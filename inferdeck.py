@@ -1,0 +1,2603 @@
+#!/usr/bin/env python3
+"""InferDeck: a compact terminal monitor for local LLM inference on Windows.
+
+Shows what a local llama.cpp server is doing (phase, prompt cache reuse, prefill and decode speed,
+context use, recent requests), next to NVIDIA GPU telemetry (NVML), WDDM dedicated and shared GPU
+memory, and Windows RAM, commit and per-process memory. Ollama models are listed too.
+
+Telemetry and display are separated: each source has its own cadence, the screen is redrawn at
+4 FPS and only changed lines are written. Standard library only. Press q to quit, ? for help.
+"""
+import argparse
+import collections
+import ctypes
+import datetime
+import http.client
+import json
+import math
+import os
+import random
+import re
+import shutil
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+from ctypes import byref, c_double, c_int, c_longlong, c_size_t, c_uint, c_ulong, c_ulonglong, c_ushort, c_void_p, c_wchar_p, sizeof
+
+VERSION = '0.3.0'
+WINDOWS = sys.platform == 'win32'
+if WINDOWS:
+    from ctypes import wintypes
+GIB = 1024**3
+MIB = 1024**2
+SERIES = 160                     # one sample per second per graph; the widest graph uses 40
+CPUS = os.cpu_count() or 1
+
+
+# ---------------------------------------------------------------- formatting
+
+def tok(value):
+    """Token counts with Swiss thousands separators: 45'709."""
+    if value is None:
+        return '—'
+    return f'{int(value):,}'.replace(',', "'")
+
+
+def gib(value, digits=1):
+    return '—' if value is None else f'{value/GIB:.{digits}f}'
+
+
+def duration(seconds, approx=False):
+    if seconds is None:
+        return '—'
+    seconds = max(0.0, seconds)
+    prefix = '~' if approx else ''
+    if seconds < 10:
+        return f'{prefix}{seconds:.1f} s'
+    if seconds < 60:
+        return f'{prefix}{seconds:.0f} s'
+    seconds = int(seconds)
+    if seconds < 3600:
+        return f'{prefix}{seconds//60}:{seconds % 60:02d}'
+    return f'{prefix}{seconds//3600}:{seconds % 3600//60:02d}:{seconds % 60:02d}'
+
+
+def rate_text(value):
+    if value is None:
+        return '—'
+    return f'{value:.1f}' if value < 1000 else f'{value:.0f}'
+
+
+def percent(part, whole):
+    return None if part is None or not whole else 100.0*part/whole
+
+
+def clock(wall):
+    return '—' if wall is None else datetime.datetime.fromtimestamp(wall).strftime('%H:%M:%S')
+
+
+def as_int(value):
+    """An integer field from JSON, or None when it is missing, null, boolean or not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value)
+
+
+def parse_prometheus(text):
+    """{metric name: value} for the samples of a Prometheus text page; labelled series are summed."""
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        match = re.match(r'^([A-Za-z_:][A-Za-z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eEinfINFNa]+)', line)
+        if not match:
+            continue
+        try:
+            value = float(match.group(3))
+        except ValueError:
+            continue
+        values[match.group(1)] = values.get(match.group(1), 0.0)+value
+    return values
+
+
+# ---------------------------------------------------------------- rate estimation
+
+class StepRate:
+    """Throughput of a token counter that advances continuously (decode) or in blocks (prompt batches).
+
+    A point is recorded only when the counter changes. The estimate spans the changes of the last
+    `window` seconds and at least one complete step, so a counter that jumps by 256 every 3.3 s
+    reads 78 tok/s instead of alternating between 0 and 512 tok/s at a 0.5 s poll interval. When
+    the counter waits clearly longer than its recent step interval, the estimate becomes the
+    average up to now: a stall pulls the number down instead of freezing the last value.
+    """
+
+    def __init__(self, window=4.0, min_steps=1, reach=15.0, horizon=30.0):
+        self.window, self.min_steps, self.reach, self.horizon = window, min_steps, reach, horizon
+        self.points = collections.deque()
+        self.last = None
+
+    def reset(self):
+        self.points.clear()
+        self.last = None
+
+    def add(self, now, count):
+        if count is None:
+            return
+        if self.last is not None and count < self.last:
+            self.reset()                                    # counter restarted: never a negative rate
+        if self.last is None or count != self.last:
+            self.points.append((now, count))
+            self.last = count
+        while len(self.points) > 2 and self.points[1][0] < now-self.horizon:
+            self.points.popleft()
+
+    def rate(self, now):
+        if len(self.points) < 2:
+            return None
+        t_last, c_last = self.points[-1]
+        start, steps = len(self.points)-2, 1
+        while start > 0:
+            earlier = self.points[start-1][0]
+            if earlier < t_last-self.reach or (earlier < t_last-self.window and steps >= self.min_steps):
+                break
+            start, steps = start-1, steps+1
+        t_first, c_first = self.points[start]
+        span = t_last-t_first
+        if span <= 0:
+            return None
+        step = span/(len(self.points)-1-start)
+        if now-t_last > max(1.5*step, 1.0):
+            return (c_last-c_first)/(now-t_first)
+        return (c_last-c_first)/span
+
+    def waiting(self, now):
+        """Seconds since the counter last moved (None before the first point)."""
+        return None if not self.points else now-self.points[-1][0]
+
+
+# ---------------------------------------------------------------- llama.cpp server log (optional)
+
+LOG_LINE = re.compile(rb'^(?:(\d+)\.(\d\d)\.(\d\d\d)\.(\d\d\d) )?(?:([A-Z]) )?slot +[^:\n]+: id +(\d+) \| task (\d+) \| ([^\n]*)',
+                      re.M)
+LOG_ANSI = re.compile(rb'\x1b\[[0-9;]*m')
+LOG_PATTERNS = dict(
+    new=re.compile(rb'new prompt, n_ctx_slot = (\d+), n_keep = (\d+), task\.n_tokens = (\d+)'),
+    cached=re.compile(rb'cached n_tokens = (\d+)'),
+    progress=re.compile(rb'prompt processing, n_tokens = +(\d+), progress = ([\d.]+), t = +([\d.]+) s'),
+    prompt_time=re.compile(rb'prompt eval time = +([\d.]+) ms / +(\d+) tokens'),
+    eval_time=re.compile(rb'^ *eval time = +([\d.]+) ms / +(\d+) tokens'),
+    release=re.compile(rb'stop processing: n_tokens = (\d+), truncated = (\d+)'))
+
+
+class LlamaLog:
+    """Incremental reader of a llama-server log file for per-request facts /slots does not expose.
+
+    The original input length of a request (task.n_tokens) is only logged, so during prefill this is
+    the one source for real progress. Only appended bytes are read. At attach time the reader steps
+    back in 4 MiB blocks until it has seen WANT finished requests (at most BACKFILL_MAX), so a verbose
+    log is never scanned in full. Matching is by task id; nothing is invented when a line is missing.
+    """
+
+    STEP = 1*MIB
+    BACKFILL_MAX = 64*MIB
+    WANT = 12
+    CHUNK = 2*MIB                        # small reads keep the transient allocations (and private bytes) low
+    KEEP = 64
+
+    def __init__(self, path, base_time=None):
+        self.path = path
+        self.pos = None
+        self.partial = b''
+        self.tasks = collections.OrderedDict()
+        self.base = base_time            # monotonic time of log offset 0 (process start until live lines refine it)
+        self.base_live = False
+        self.state = 'attaching'
+        self.error = None
+        self.bytes_read = 0
+        self.catch_up = None             # file size at attach time: bytes before it are history
+
+    def _start_offset(self, handle, size):
+        start, found = size, 0
+        while start > 0 and size-start < self.BACKFILL_MAX and found < self.WANT:
+            start = max(0, start-self.STEP)
+            handle.seek(start)
+            found += handle.read(min(self.STEP, size-start)).count(b'stop processing: n_tokens')
+        return start
+
+    def read(self):
+        """(new bytes, is_history) since the last call, or None. File access only; parsing is separate."""
+        try:
+            size = os.stat(self.path).st_size
+        except OSError as error:
+            self.state, self.error = 'missing', str(error)
+            return None
+        try:
+            with open(self.path, 'rb') as handle:
+                if self.pos is None or size < self.pos:          # attach, or the file was truncated/replaced
+                    self.pos = self._start_offset(handle, size) if self.pos is None else 0
+                    self.catch_up, self.partial, skip = size, b'', self.pos > 0
+                else:
+                    skip = False
+                if size <= self.pos:
+                    self.state = 'ok'
+                    return None
+                handle.seek(self.pos)
+                data = handle.read(min(size-self.pos, self.CHUNK))
+        except OSError as error:
+            self.state, self.error = 'unreadable', str(error)
+            return None
+        self.pos += len(data)
+        self.bytes_read += len(data)
+        self.state = 'ok'
+        history = self.catch_up is not None and self.pos <= self.catch_up
+        if skip:
+            cut = data.find(b'\n')
+            data = data[cut+1:] if cut >= 0 else b''
+        return data, history
+
+    def parse(self, data, now, live):
+        """Parse complete lines; an incomplete last line waits for the next call. No large copies."""
+        self.state = 'ok'
+        start = 0
+        if self.partial:
+            first = data.find(b'\n')
+            if first < 0:
+                self.partial = (self.partial+data)[-65536:]
+                return
+            self._parse_block(self.partial+data[:first+1], 0, first+1+len(self.partial), now, live)
+            start = first+1
+        cut = data.rfind(b'\n')
+        self.partial = data[cut+1:] if cut+1 < len(data) else b''
+        if len(self.partial) > 65536:
+            self.partial = b''
+        if cut >= start:
+            self._parse_block(data, start, cut+1, now, live)
+
+    def _parse_block(self, data, start, end, now, live):
+        if b'\x1b' in data[start:end]:
+            data, start, end = LOG_ANSI.sub(b'', data[start:end]), 0, None
+        newest = None
+        for match in (LOG_LINE.finditer(data, start, end) if end is not None else LOG_LINE.finditer(data)):
+            level_name = match.group(5)
+            if level_name not in (None, b'I'):
+                continue
+            offset = None
+            if match.group(1) is not None:
+                minutes, seconds, millis, micros = (int(g) for g in match.group(1, 2, 3, 4))
+                offset = minutes*60+seconds+millis/1e3+micros/1e6
+                newest = offset
+            self._message(int(match.group(6)), int(match.group(7)), match.group(8).rstrip(b'\r'), offset)
+        if live and newest is not None:
+            base = now-newest                    # a line is written before it is read: never too early
+            self.base = base if not self.base_live or self.base is None else min(self.base, base)
+            self.base_live = True
+
+    def _record(self, task):
+        record = self.tasks.get(task)
+        if record is None:
+            record = self.tasks[task] = dict(task=task)
+            while len(self.tasks) > self.KEEP:
+                self.tasks.popitem(last=False)
+        return record
+
+    def _message(self, slot, task, message, offset):
+        patterns = LOG_PATTERNS
+        if message.startswith(b'new prompt'):
+            match = patterns['new'].search(message)
+            if match:
+                self.tasks.pop(task, None)
+                record = self._record(task)
+                record.update(slot=slot, n_ctx=int(match.group(1)), input=int(match.group(3)), start=offset)
+            return
+        record = self.tasks.get(task)
+        if record is None:
+            return
+        if message.startswith(b'cached n_tokens'):
+            match = patterns['cached'].search(message)
+            if match and 'cached' not in record:
+                record['cached'] = int(match.group(1))
+        elif message.startswith(b'prompt processing'):
+            match = patterns['progress'].search(message)
+            if match:
+                record.update(progress_new=int(match.group(1)), progress_t=float(match.group(3)), progress_at=offset)
+        elif message.startswith(b'init sampler'):
+            record['prefill_end'] = offset
+        elif message.startswith(b'prompt eval time'):
+            match = patterns['prompt_time'].search(message)
+            if match:
+                record.update(prompt_ms=float(match.group(1)), prompt_new=int(match.group(2)))
+        elif b'eval time' in message[:24]:
+            match = patterns['eval_time'].search(message)
+            if match:
+                record.update(eval_ms=float(match.group(1)), eval_tokens=int(match.group(2)))
+        elif message.startswith(b'stop processing'):
+            match = patterns['release'].search(message)
+            if match:
+                record.update(ctx_end=int(match.group(1)), truncated=match.group(2) != b'0', end=offset, done=True)
+
+    def to_mono(self, offset):
+        return None if offset is None or self.base is None else self.base+offset
+
+
+# ---------------------------------------------------------------- llama.cpp slot tracking
+
+def slot_values(raw):
+    """Typed view of one /slots entry; missing or malformed fields stay None (never 0)."""
+    if not isinstance(raw, dict):
+        return None
+    head = raw.get('next_token')
+    head = head[0] if isinstance(head, list) and head and isinstance(head[0], dict) else {}
+    params = raw.get('params') if isinstance(raw.get('params'), dict) else {}
+    processing = raw.get('is_processing')
+    return dict(id=raw.get('id'), task=as_int(raw.get('id_task')), n_ctx=as_int(raw.get('n_ctx')),
+                processing=processing if isinstance(processing, bool) else None,
+                occupancy=as_int(raw.get('n_prompt_tokens')),               # prompt.tokens.size(): includes generated
+                processed=as_int(raw.get('n_prompt_tokens_processed')),     # new prompt tokens of this task
+                cached=as_int(raw.get('n_prompt_tokens_cache')),            # prompt tokens reused from the slot cache
+                decoded=as_int(head.get('n_decoded')), remain=as_int(head.get('n_remain')),
+                n_predict=as_int(params.get('n_predict', params.get('max_tokens'))))
+
+
+class SlotTracker:
+    """Phase, timing and live rates of one slot across polls; finished requests become history rows.
+
+    llama.cpp semantics, verified on build b12588 against its source and a live capture:
+    n_prompt_tokens is the slot's token count (cached prefix + processed prompt + the prompt batch
+    in flight + generated tokens), not the request length. n_prompt_tokens_cache and
+    n_prompt_tokens_processed split the input once prefill is done; during prefill the full input
+    length is not exposed. When a request ends, the slot reports zeros for processed, cached and
+    decoded but keeps n_prompt_tokens (prompt + output kept in the cache), so the final counts are
+    taken from the last busy sample and from that occupancy.
+    """
+
+    def __init__(self, slot_id):
+        self.id = slot_id
+        self.values = None           # last sample
+        self.busy_values = None      # last sample of the running task
+        self.task = None
+        self.done = True
+        self.since = None            # first observation of the running task
+        self.start_seen = False      # first observed before any prompt batch had completed
+        self.phase = None
+        self.phase_since = None
+        self.first_decode = None     # (time, count) of the first observation with output
+        self.last_decode = None      # (time, count) of the latest change of the output counter
+        self.prefill_end = None
+        self.prefill = StepRate(window=5.0, min_steps=2)
+        self.decode = StepRate(window=4.0)
+
+    @staticmethod
+    def phase_of(values):
+        if values is None or values['processing'] is None:
+            return 'unknown'
+        if values['processing'] is False:
+            return 'idle'
+        if values['decoded'] is None:
+            return 'busy'
+        return 'decode' if values['decoded'] > 0 else 'prefill'
+
+    def update(self, now, values):
+        """Apply one sample; returns the history rows of requests that ended (possibly none)."""
+        finished = []
+        task = values['task']
+        phase = self.phase_of(values)
+        running = phase in ('prefill', 'decode', 'busy')
+        if task is not None and task != self.task:
+            if self.task is not None and not self.done and self.busy_values:
+                finished.append(self._row(now, self.busy_values, None, 'unseen end'))
+            first = self.task is None
+            self.task, self.done = task, not running
+            self.prefill.reset()
+            self.decode.reset()
+            self.first_decode = self.last_decode = self.prefill_end = self.busy_values = None
+            self.since = now if running else None
+            if running:
+                self.start_seen = (values['processed'] or 0) == 0 and (values['decoded'] or 0) == 0
+            elif phase == 'idle' and not first:
+                finished.append(self._row(now, None, values, 'unseen'))     # began and ended between two polls
+        if task == self.task and running and not self.done:
+            self.busy_values = values
+            if phase == 'prefill':
+                self.prefill.add(now, values['processed'])
+            if values['decoded']:
+                if self.first_decode is None:
+                    self.first_decode = (now, values['decoded'])
+                    self.prefill_end = now
+                if self.last_decode is None or values['decoded'] != self.last_decode[1]:
+                    self.last_decode = (now, values['decoded'])
+                self.decode.add(now, values['decoded'])
+        if task == self.task and phase == 'idle' and not self.done:
+            finished.append(self._row(now, self.busy_values, values, None))
+            self.done = True
+        if phase != self.phase or task != (self.values or {}).get('task'):
+            self.phase, self.phase_since = phase, now
+        self.values = values
+        return finished
+
+    def _row(self, now, busy, idle, status):
+        """History row from the last busy sample and (if seen) the idle sample after the request."""
+        busy = busy or {}
+        cached, processed, decoded = busy.get('cached'), busy.get('processed'), busy.get('decoded')
+        input_total = None if cached is None or processed is None or busy.get('decoded') in (None, 0) else cached+processed
+        ctx_end = (idle or {}).get('occupancy') if idle else None
+        output = decoded
+        if ctx_end is not None and input_total is not None:
+            kept = ctx_end-input_total                    # tokens added to the context; the last sampled one is not kept
+            output = kept if output is None else max(output, kept)
+        task = busy.get('task') if busy else (idle or {}).get('task')
+        row = dict(task=task, slot=self.id, end=now, source='slots', input=input_total, cached=cached, new=processed,
+                   output=output, ctx_end=ctx_end, n_predict=busy.get('n_predict'), prefill_s=None, decode_s=None,
+                   prefill_rate=None, decode_rate=None, prefill_exact=False, decode_exact=False, output_exact=False)
+        if busy and self.since is not None and self.start_seen and self.prefill_end is not None:
+            row['prefill_s'] = self.prefill_end-self.since
+            if processed and row['prefill_s'] > 0:
+                row['prefill_rate'] = processed/row['prefill_s']
+        if busy and self.first_decode and self.last_decode and self.last_decode[0] > self.first_decode[0]:
+            span = self.last_decode[0]-self.first_decode[0]
+            row['decode_rate'] = (self.last_decode[1]-self.first_decode[1])/span
+            row['decode_s'] = output/row['decode_rate'] if output and row['decode_rate'] else None
+        if status is None:
+            limit = busy.get('n_predict')
+            status = 'limit' if limit and limit > 0 and (busy.get('remain') == 0 or (output or 0) >= limit) else 'done'
+        row['status'] = status
+        return row
+
+
+# ---------------------------------------------------------------- HTTP
+
+class HttpClient:
+    """GET with one persistent HTTP/1.1 connection per server (no proxy, no per-request setup)."""
+
+    CONNECT_TIMEOUT = 2.5
+
+    def __init__(self, url):
+        parts = urllib.parse.urlsplit(url)
+        self.host, self.port = parts.hostname or '127.0.0.1', parts.port or 80
+        self.base = parts.path.rstrip('/')
+        self.connection = None
+        self.pending_since = None
+        self.requests = 0
+
+    def close(self):
+        if self.connection is not None:
+            try:
+                self.connection.close()
+            except OSError:
+                pass
+        self.connection = None
+
+    def get(self, path, timeout):
+        """(status, body bytes, None) or (None, None, error text). Never raises."""
+        for attempt in (0, 1):
+            reused = self.connection is not None
+            try:
+                if self.connection is None:
+                    self.connection = http.client.HTTPConnection(self.host, self.port, timeout=self.CONNECT_TIMEOUT)
+                    self.connection.connect()
+                self.connection.sock.settimeout(timeout)
+                self.pending_since = time.monotonic()
+                self.requests += 1
+                self.connection.request('GET', self.base+path)
+                response = self.connection.getresponse()
+                body = response.read()
+                if response.will_close:
+                    self.close()
+                return response.status, body, None
+            except socket.timeout:
+                self.close()
+                return None, None, 'timeout'
+            except (http.client.HTTPException, OSError) as error:
+                self.close()
+                if reused and attempt == 0:
+                    continue                    # a kept-alive connection the server closed: retry once
+                return None, None, str(getattr(error, 'strerror', None) or error)
+            finally:
+                self.pending_since = None
+        return None, None, 'failed'
+
+
+def json_or_none(body):
+    try:
+        return json.loads(body)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return None
+
+
+# ---------------------------------------------------------------- llama.cpp source
+
+class LlamaCppSource:
+    kind = 'llama.cpp'
+    SLOTS_TIMEOUT = 15.0          # /slots waits for the end of the current prompt batch
+    METRICS_EVERY = 2.0
+    PROPS_EVERY = 60.0
+    LOG_EVERY = 1.0
+    OFFLINE_RETRY = 3.0
+
+    def __init__(self, url, interval=0.5, log_path=None, events=None):
+        self.url = url.rstrip('/')
+        parts = urllib.parse.urlsplit(self.url)
+        self.port = parts.port or 80
+        self.label = f'{parts.hostname}:{self.port}'
+        self.interval = interval
+        self.client = HttpClient(self.url)
+        self.emit = events or (lambda now, level, text: None)
+        self.log_manual = log_path
+        self.log = None
+        self.state = 'unknown'
+        self.ever_online = False
+        self.error = None
+        self.history = collections.deque(maxlen=40)
+        self.gen_series = collections.deque(maxlen=SERIES)
+        self.prompt_series = collections.deque(maxlen=SERIES)
+        self.slots_bytes = 0
+        self.next_metrics = self.next_props = self.next_log = 0.0
+        self._reset(None)
+        if log_path:
+            self.set_log(log_path, None)
+
+    def _reset(self, now):
+        self.props = None
+        self.trackers = {}
+        self.slots_status = None
+        self.slots_at = None
+        self.metrics = None
+        self.metrics_status = None
+        self.finished = dict(gen=None, prompt=None)
+        self.metric_events = collections.deque(maxlen=12)
+        self.exact_prefill = collections.OrderedDict()
+        self._counters = None
+        self._series_at = None
+        self.next_metrics = self.next_props = 0.0
+
+    def set_log(self, path, base_time):
+        if path and (self.log is None or os.path.normcase(self.log.path) != os.path.normcase(path)):
+            self.log = LlamaLog(path, base_time)
+            self.next_log = 0.0
+
+    # -- network part (no lock held)
+
+    def fetch(self, now):
+        raw = dict(at=now)
+        began = time.monotonic()
+        status, body, error = self.client.get('/slots', self.SLOTS_TIMEOUT)
+        raw['slots_received'] = now+(time.monotonic()-began)          # on the caller's clock
+        raw['slots'] = (status, json_or_none(body) if status == 200 else None, error)
+        if status == 200:
+            self.slots_bytes = len(body)
+        if status != 200:
+            if status is None and error != 'timeout':
+                return raw                               # refused or unreachable: no second connect attempt
+            h_status, h_body, h_error = self.client.get('/health', 2.0)
+            raw['health'] = (h_status, json_or_none(h_body) if h_body else None, h_error)
+            if h_status is None:
+                return raw
+        if now >= self.next_metrics:
+            m_status, m_body, m_error = self.client.get('/metrics', 5.0)
+            raw['metrics'] = (m_status, parse_prometheus(m_body.decode('utf-8', 'replace')) if m_status == 200 else None, m_error)
+        if self.props is None or now >= self.next_props:
+            p_status, p_body, p_error = self.client.get('/props', 5.0)
+            raw['props'] = (p_status, json_or_none(p_body) if p_status == 200 else None, p_error)
+        if self.log is not None and now >= self.next_log:
+            chunks = []
+            for _ in range(4):                    # catching up: up to 4 blocks of 2 MiB per poll
+                chunk = self.log.read()
+                if chunk is None:
+                    break
+                chunks.append(chunk)
+                if not chunk[1]:
+                    break                         # live data: one read holds everything new
+            raw['log'] = chunks
+        return raw
+
+    def next_poll(self, now):
+        return now+(self.interval if self.state in ('online', 'loading') else self.OFFLINE_RETRY)
+
+    # -- state update (monitor lock held)
+
+    def ingest(self, now, raw):
+        status, slots, error = raw['slots']
+        health = raw.get('health')
+        if status is None and (health is None or health[0] is None):
+            if self.state != 'offline':
+                if self.state in ('online', 'loading'):
+                    self._lose_running(now, 'lost')
+                    self.emit(now, 'warn', f'llama.cpp {self.label} offline ({error})')
+                self._reset(now)
+            self.state, self.error = 'offline', error
+            return
+        if self.state not in ('online', 'loading'):
+            self.emit(now, 'info', f'llama.cpp {self.label} ' + ('back online' if self.ever_online else 'online'))
+            self.ever_online = True
+            self._reset(now)
+        loading = status == 503 or (health is not None and health[0] == 503)
+        self.state, self.error = ('loading' if loading else 'online'), None
+        received = raw.get('slots_received', now)
+        if 'props' in raw:
+            self.next_props = now+self.PROPS_EVERY
+            if raw['props'][0] == 200 and isinstance(raw['props'][1], dict):
+                self.props = raw['props'][1]
+            elif self.props is None:
+                self.props = {}
+                self.next_props = now+5.0
+        if 'log' in raw:
+            chunks = raw.get('log') or []
+            catching_up = bool(chunks) and chunks[-1][1]
+            self.next_log = now+(0.0 if catching_up else self.LOG_EVERY)     # history: next blocks on the next poll
+            for data, history in chunks:
+                self.log.parse(data, received, live=not history)
+            if any(history for _, history in chunks):
+                self._backfill_history()
+        if status == 200 and isinstance(slots, list):
+            self.slots_status, self.slots_at = 'ok', received
+            self._slots(received, slots)
+        elif status in (501, 404):
+            self.slots_status = 'disabled (start with --slots)'
+        elif status == 200:
+            self.slots_status = 'malformed response'
+        elif status == 503:
+            self.slots_status = 'model loading'
+        else:
+            self.slots_status = f'no reply ({error or status})'
+        if 'metrics' in raw:                        # fetched after /slots: may already include what /slots showed
+            self.next_metrics = now+self.METRICS_EVERY
+            m_status, metrics, m_error = raw['metrics']
+            if metrics is not None:
+                self._metrics(now, metrics)
+                self.metrics_status = 'ok'
+            else:
+                self.metrics, self.metrics_status = None, ('disabled (start with --metrics)' if m_status in (501, 404)
+                                                           else f'unavailable ({m_status or m_error})')
+        self._match_metrics(now)
+        self._upgrade_history()
+        self._push_series(now)
+
+    def _metrics(self, now, metrics):
+        """Counter deltas. In b12588 the prompt counters move once when a prefill ends and the
+        generation counters once when a request is released, so a delta usually is one request."""
+        keys = ('llamacpp:tokens_predicted_total', 'llamacpp:tokens_predicted_seconds_total',
+                'llamacpp:prompt_tokens_total', 'llamacpp:prompt_seconds_total')
+        current = tuple(metrics.get(key) for key in keys)
+        last, self._counters = self._counters, current
+        if last is not None and None not in current and None not in last:
+            if any(c < l for c, l in zip(current, last)):
+                self.emit(now, 'warn', f'llama.cpp {self.label}: counters went back (server restarted)')
+                self._restart(now)
+                self._counters = current
+            else:
+                for name, tokens, seconds in (('gen', 0, 1), ('prompt', 2, 3)):
+                    added, spent = current[tokens]-last[tokens], current[seconds]-last[seconds]
+                    if added > 0 and spent > 0:
+                        self.finished[name] = added/spent
+                        self.metric_events.append((name, int(round(added)), spent, now))
+        self.metrics = metrics
+
+    def _match_metrics(self, now):
+        """Attach an exact counter delta to the one request it can belong to; ambiguous deltas stay unused."""
+        for event in list(self.metric_events):
+            kind, tokens, seconds, at = event
+            if now-at > 30:
+                self.metric_events.remove(event)
+                continue
+            if kind == 'prompt':
+                tasks = {t.task for t in self.trackers.values()
+                         if t.busy_values and t.first_decode and t.busy_values['processed'] == tokens}
+                tasks |= {row['task'] for row in list(self.history)[:4] if row['new'] == tokens and not row['prefill_exact']}
+                if len(tasks) == 1:
+                    task = tasks.pop()
+                    self.exact_prefill[task] = (tokens, seconds)
+                    while len(self.exact_prefill) > 16:
+                        self.exact_prefill.popitem(last=False)
+                    for row in self.history:
+                        if row['task'] == task:
+                            self._apply_prefill(row)
+                    self.metric_events.remove(event)
+            else:
+                rows = [row for row in list(self.history)[:4] if not row['decode_exact'] and row['output'] is not None
+                        and abs(row['output']-tokens) <= 2 and row['end'] is not None and abs(row['end']-at) < 10]
+                if len(rows) == 1:
+                    row = rows[0]
+                    row.update(output=tokens, decode_s=seconds, decode_rate=tokens/seconds,
+                               decode_exact=True, output_exact=True)
+                    if row['source'] == 'slots':
+                        row['source'] = 'metrics'
+                    self.metric_events.remove(event)
+
+    def _apply_prefill(self, row):
+        exact = self.exact_prefill.get(row['task'])
+        if exact and not row['prefill_exact'] and exact[0] == row['new']:
+            row.update(prefill_s=exact[1], prefill_rate=exact[0]/exact[1], prefill_exact=True)
+            if row['source'] == 'slots':
+                row['source'] = 'metrics'
+
+    def _restart(self, now):
+        self._lose_running(now, 'lost')
+        self._reset(now)
+
+    def on_process_change(self, now, old_pid, new_pid):
+        self.emit(now, 'warn', f'llama.cpp {self.label}: server process changed (pid {old_pid} -> {new_pid})')
+        self._restart(now)
+        self.log = None if not self.log_manual else LlamaLog(self.log_manual)
+
+    def _lose_running(self, now, status):
+        for tracker in self.trackers.values():
+            if tracker.task is not None and not tracker.done and tracker.busy_values:
+                self._add_history(tracker._row(now, tracker.busy_values, None, status))
+                tracker.done = True
+
+    def _slots(self, now, slots):
+        parsed = [values for values in map(slot_values, slots) if values is not None]
+        for values in parsed:
+            tracker = self.trackers.get(values['id'])
+            if tracker and tracker.task is not None and values['task'] is not None and values['task'] < tracker.task:
+                self.emit(now, 'warn', f'llama.cpp {self.label}: task ids went back (server restarted)')
+                self._restart(now)
+                break
+        seen = set()
+        for values in parsed:
+            key = values['id']
+            seen.add(key)
+            tracker = self.trackers.get(key)
+            if tracker is None:
+                tracker = self.trackers[key] = SlotTracker(key)
+            for row in tracker.update(now, values):
+                self._add_history(row)
+        for key in set(self.trackers)-seen:
+            del self.trackers[key]
+
+    def _add_history(self, row):
+        for index, old in enumerate(self.history):
+            if old['task'] == row['task'] and old.get('slot') == row.get('slot'):
+                if old['status'] not in ('unseen end', 'unseen'):
+                    return
+                del self.history[index]
+                break
+        self._apply_prefill(row)
+        self._apply_log(row)
+        self.history.appendleft(row)
+
+    def _apply_log(self, row):
+        record = self.log.tasks.get(row['task']) if self.log else None
+        if not record or not record.get('done') or record.get('slot') not in (None, row.get('slot')):
+            return False
+        row.update(source='log', input=record.get('input', row['input']), cached=record.get('cached', row['cached']),
+                   new=record.get('prompt_new', row['new']), ctx_end=record.get('ctx_end', row['ctx_end']))
+        if record.get('prompt_ms') is not None:
+            seconds = record['prompt_ms']/1000
+            row.update(prefill_s=seconds, prefill_exact=True,
+                       prefill_rate=row['new']/seconds if row['new'] and seconds > 0 else None)
+        if record.get('eval_ms') is not None:
+            seconds, tokens = record['eval_ms']/1000, record.get('eval_tokens')
+            row.update(decode_s=seconds, decode_exact=True, output=tokens, output_exact=tokens is not None,
+                       decode_rate=tokens/seconds if tokens and seconds > 0 else None)
+        if record.get('truncated'):
+            row['status'] = 'truncated'
+        end = self.log.to_mono(record.get('end'))
+        if end is not None:
+            row['end'] = end
+        return True
+
+    def _upgrade_history(self):
+        if not self.log:
+            return
+        for row in self.history:
+            if row['source'] != 'log':
+                self._apply_log(row)
+
+    def _backfill_history(self):
+        known = {row['task'] for row in self.history}
+        rows = []
+        for record in self.log.tasks.values():
+            if record.get('done') and record['task'] not in known:
+                row = dict(task=record['task'], slot=record.get('slot'), end=None, source='log', input=None, cached=None,
+                           new=None, output=None, ctx_end=None, n_predict=None, prefill_s=None, decode_s=None,
+                           prefill_rate=None, decode_rate=None, prefill_exact=False, decode_exact=False,
+                           output_exact=False, status='done')
+                self._apply_log(row)
+                rows.append(row)
+        for row in rows[-10:]:
+            self.history.appendleft(row)
+        ordered = sorted(self.history, key=lambda r: r['task'], reverse=True)
+        self.history.clear()
+        self.history.extend(ordered)
+
+    def _push_series(self, now):
+        if self._series_at is not None and now-self._series_at < 1.0:
+            return
+        self._series_at = now
+        gen = prompt = None
+        known = False
+        for tracker in self.trackers.values():
+            phase = tracker.phase
+            if phase in ('idle', 'prefill', 'decode'):
+                known = True
+            if phase == 'decode':
+                gen = (gen or 0.0)+(tracker.decode.rate(now) or 0.0)
+            if phase == 'prefill':
+                prompt = (prompt or 0.0)+(tracker.prefill.rate(now) or 0.0)
+        stale = self.slots_at is None or now-self.slots_at > 3.0
+        if known and not stale:
+            gen, prompt = gen or 0.0, prompt or 0.0
+        self.gen_series.append(None if stale else gen)
+        self.prompt_series.append(None if stale else prompt)
+
+    # -- view for rendering (monitor lock held)
+
+    def view(self, now):
+        props = self.props or {}
+        settings = props.get('default_generation_settings') if isinstance(props.get('default_generation_settings'), dict) else {}
+        model = props.get('model_alias') or os.path.basename(str(props.get('model_path') or '')) or None
+        metrics = self.metrics or {}
+        pending = self.client.pending_since
+        view = dict(kind=self.kind, url=self.url, label=self.label, port=self.port, state=self.state, error=self.error,
+                    model=model, quant=(props.get('model_ftype') or '').split(' ')[0] or None,
+                    n_ctx=as_int(settings.get('n_ctx')), total_slots=as_int(props.get('total_slots')),
+                    build=props.get('build_info'), slots_status=self.slots_status, metrics_status=self.metrics_status,
+                    sample_age=None if self.slots_at is None else now-self.slots_at,
+                    pending=None if pending is None else time.monotonic()-pending,
+                    requests_processing=as_int(metrics.get('llamacpp:requests_processing')),
+                    requests_deferred=as_int(metrics.get('llamacpp:requests_deferred')),
+                    kv_usage=metrics.get('llamacpp:kv_cache_usage_ratio'),
+                    metrics_last=dict(self.finished), history=[dict(row) for row in self.history],
+                    gen_series=list(self.gen_series)[-40:], prompt_series=list(self.prompt_series)[-40:],
+                    log=None if self.log is None else dict(path=self.log.path, state=self.log.state, error=self.log.error),
+                    slots_bytes=self.slots_bytes, slots=[])
+        for key in sorted(self.trackers, key=lambda k: (k is None, k if isinstance(k, int) else 0)):
+            view['slots'].append(self._slot_view(now, self.trackers[key]))
+        return view
+
+    def _slot_view(self, now, tracker):
+        values = tracker.values or {}
+        busy = tracker.busy_values or {}
+        record = self.log.tasks.get(tracker.task) if self.log and tracker.task is not None else None
+        if record and record.get('slot') not in (None, tracker.id):
+            record = None
+        phase = tracker.phase
+        running = not tracker.done and phase in ('prefill', 'decode', 'busy')
+        source = busy if running else values
+        cached, processed, decoded = source.get('cached'), source.get('processed'), source.get('decoded')
+        view = dict(id=tracker.id, phase=phase, task=tracker.task, running=running,
+                    phase_elapsed=None if tracker.phase_since is None else now-tracker.phase_since,
+                    task_elapsed=None if tracker.since is None or not running else now-tracker.since,
+                    start_seen=tracker.start_seen, n_ctx=values.get('n_ctx'), occupancy=values.get('occupancy'),
+                    cached=cached, processed=processed, decoded=decoded, remain=values.get('remain') if running else None,
+                    n_predict=values.get('n_predict'), input=None, input_basis=None, input_partial=None,
+                    new_total=None, ttft=None, ttft_exact=False, last=None, task_elapsed_exact=False,
+                    decode_elapsed=None, decode_elapsed_lower=False,
+                    prefill_rate=tracker.prefill.rate(now) if phase == 'prefill' else None,
+                    decode_rate=tracker.decode.rate(now) if phase == 'decode' else None,
+                    prefill_avg=None, decode_avg=None, prefill_wait=tracker.prefill.waiting(now) if phase == 'prefill' else None)
+        if not running:
+            view['last'] = next((dict(row) for row in self.history if row['task'] == tracker.task), None)
+            return view
+        if record and record.get('input') is not None:
+            view['input'], view['input_basis'] = record['input'], 'log'
+            if record.get('cached') is not None:
+                view['new_total'] = record['input']-record['cached']
+        elif phase in ('decode', 'busy') and cached is not None and processed is not None and decoded:
+            view['input'], view['input_basis'] = cached+processed, 'slots'
+        elif phase == 'prefill':
+            view['input_partial'] = values.get('occupancy')      # cached + processed + the batch in flight
+        if tracker.since is not None:
+            exact = self.exact_prefill.get(tracker.task)
+            if record and record.get('start') is not None and self.log.to_mono(record['start']) is not None:
+                view['task_elapsed'], view['task_elapsed_exact'] = now-self.log.to_mono(record['start']), True
+                if record.get('prefill_end') is not None:
+                    view['ttft'], view['ttft_exact'] = record['prefill_end']-record['start'], True
+                    if phase == 'decode':
+                        view['decode_elapsed'] = now-self.log.to_mono(record['prefill_end'])
+            if phase == 'decode' and view['decode_elapsed'] is None and tracker.prefill_end is not None:
+                view['decode_elapsed'] = now-tracker.prefill_end
+                view['decode_elapsed_lower'] = tracker.prefill_end <= tracker.since     # first seen already decoding
+            if view['ttft'] is None and exact:
+                view['ttft'], view['ttft_exact'] = exact[1], True
+            if view['ttft'] is None and tracker.prefill_end is not None and tracker.start_seen:
+                view['ttft'] = tracker.prefill_end-tracker.since
+            if exact:
+                view['prefill_avg'] = exact[0]/exact[1]
+            elif record and record.get('progress_t') and phase == 'prefill':
+                view['prefill_avg'] = record['progress_new']/record['progress_t']
+            else:
+                elapsed = view['ttft'] if view['ttft'] is not None else (
+                    now-tracker.since if phase == 'prefill' and tracker.start_seen else None)
+                if processed and elapsed:
+                    view['prefill_avg'] = processed/elapsed
+            if tracker.first_decode and tracker.last_decode and tracker.last_decode[0] > tracker.first_decode[0]:
+                view['decode_avg'] = (tracker.last_decode[1]-tracker.first_decode[1])/(tracker.last_decode[0]-tracker.first_decode[0])
+        return view
+
+
+# ---------------------------------------------------------------- Ollama source
+
+class OllamaSource:
+    kind = 'Ollama'
+    OFFLINE_RETRY = 5.0
+
+    def __init__(self, url, interval=2.0, events=None):
+        self.url = url.rstrip('/')
+        parts = urllib.parse.urlsplit(self.url)
+        self.port = parts.port or 80
+        self.label = f'{parts.hostname}:{self.port}'
+        self.interval = interval
+        self.client = HttpClient(self.url)
+        self.emit = events or (lambda now, level, text: None)
+        self.state, self.error, self.models = 'unknown', None, []
+
+    def fetch(self, now):
+        status, body, error = self.client.get('/api/ps', 3.0)
+        return dict(at=now, ps=(status, json_or_none(body) if status == 200 else None, error))
+
+    def next_poll(self, now):
+        return now+(self.interval if self.state == 'online' else self.OFFLINE_RETRY)
+
+    def ingest(self, now, raw):
+        status, data, error = raw['ps']
+        if status is None:
+            if self.state == 'online':
+                self.emit(now, 'warn', f'Ollama {self.label} offline')
+            self.state, self.error, self.models = 'offline', error, []
+            return
+        if self.state == 'offline':
+            self.emit(now, 'info', f'Ollama {self.label} online')
+        self.state, self.error = 'online', None
+        rows = []
+        for model in (data or {}).get('models') or [] if isinstance(data, dict) else []:
+            if not isinstance(model, dict):
+                continue
+            left = None
+            if model.get('expires_at'):
+                try:
+                    left = datetime.datetime.fromisoformat(str(model['expires_at']).replace('Z', '+00:00')).timestamp()-time.time()
+                except ValueError:
+                    left = None
+            details = model.get('details') if isinstance(model.get('details'), dict) else {}
+            rows.append(dict(name=model.get('name'), size=as_int(model.get('size')), size_vram=as_int(model.get('size_vram')),
+                             context=as_int(model.get('context_length')), expires_in=left,
+                             parameters=details.get('parameter_size'), quant=details.get('quantization_level')))
+        self.models = rows
+
+    def view(self, now):
+        return dict(kind=self.kind, url=self.url, label=self.label, port=self.port, state=self.state,
+                    error=self.error, models=[dict(m) for m in self.models])
+
+
+# ---------------------------------------------------------------- Pi configuration (optional, read-only)
+
+def open_text(path):
+    with open(path, encoding='utf-8') as handle:
+        return handle.read()
+
+
+class PiConfig:
+    """Pi's own context window and compaction setting, read from its agent directory when given.
+
+    Kept apart from llama.cpp's allocation: Pi decides compaction from its configured window and
+    its own token estimate, which need not match the server's n_ctx or token count.
+    """
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.stamp = None
+        self.value = None
+
+    def read(self):
+        paths = [os.path.join(self.directory, name) for name in ('settings.json', 'models.json')]
+        try:
+            stamp = tuple(os.stat(path).st_mtime for path in paths)
+        except OSError as error:
+            self.value = dict(error=str(error))
+            return self.value
+        if stamp == self.stamp:
+            return self.value
+        self.stamp = stamp
+        try:
+            settings, models = (json.loads(open_text(path)) for path in paths)
+        except (OSError, ValueError) as error:
+            self.value = dict(error=str(error))
+            return self.value
+        compaction = settings.get('compaction') if isinstance(settings.get('compaction'), dict) else {}
+        provider = ((models.get('providers') or {}).get(settings.get('defaultProvider')) or {})
+        model = next((m for m in provider.get('models') or [] if m.get('id') == settings.get('defaultModel')), {})
+        window = as_int(model.get('contextWindow'))
+        reserve = as_int(compaction.get('reserveTokens'))
+        enabled = compaction.get('enabled', True) is not False
+        self.value = dict(model=settings.get('defaultModel'), window=window, max_tokens=as_int(model.get('maxTokens')),
+                          compaction=enabled, reserve=reserve,
+                          threshold=window-reserve if enabled and window and reserve is not None else None)
+        return self.value
+
+
+# ---------------------------------------------------------------- Windows: memory, CPU, processes
+
+if WINDOWS:
+    class _MemoryStatus(ctypes.Structure):
+        _fields_ = [('dwLength', wintypes.DWORD), ('dwMemoryLoad', wintypes.DWORD),
+                    ('ullTotalPhys', c_ulonglong), ('ullAvailPhys', c_ulonglong),
+                    ('ullTotalPageFile', c_ulonglong), ('ullAvailPageFile', c_ulonglong),
+                    ('ullTotalVirtual', c_ulonglong), ('ullAvailVirtual', c_ulonglong),
+                    ('ullAvailExtendedVirtual', c_ulonglong)]
+
+    class _PerformanceInformation(ctypes.Structure):
+        _fields_ = [('cb', wintypes.DWORD), ('CommitTotal', c_size_t), ('CommitLimit', c_size_t),
+                    ('CommitPeak', c_size_t), ('PhysicalTotal', c_size_t), ('PhysicalAvailable', c_size_t),
+                    ('SystemCache', c_size_t), ('KernelTotal', c_size_t), ('KernelPaged', c_size_t),
+                    ('KernelNonpaged', c_size_t), ('PageSize', c_size_t), ('HandleCount', wintypes.DWORD),
+                    ('ProcessCount', wintypes.DWORD), ('ThreadCount', wintypes.DWORD)]
+
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD),
+                    ('PeakWorkingSetSize', c_size_t), ('WorkingSetSize', c_size_t),
+                    ('QuotaPeakPagedPoolUsage', c_size_t), ('QuotaPagedPoolUsage', c_size_t),
+                    ('QuotaPeakNonPagedPoolUsage', c_size_t), ('QuotaNonPagedPoolUsage', c_size_t),
+                    ('PagefileUsage', c_size_t), ('PeakPagefileUsage', c_size_t), ('PrivateUsage', c_size_t)]
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [('Length', c_ushort), ('MaximumLength', c_ushort), ('Buffer', c_void_p)]
+
+
+def _filetime(value):
+    return (value.dwHighDateTime << 32) | value.dwLowDateTime
+
+
+class WindowsSystem:
+    """Memory, commit, CPU and per-process facts through kernel32/iphlpapi/ntdll; nothing is installed."""
+
+    def __init__(self):
+        self.kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        self.iphlpapi = ctypes.WinDLL('iphlpapi')
+        self.ntdll = ctypes.WinDLL('ntdll')
+        self.shell32 = ctypes.WinDLL('shell32')
+        k = self.kernel32
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        k.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, c_void_p, wintypes.DWORD]
+        k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)]*4
+        k.LocalFree.argtypes = [c_void_p]
+        self.ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, c_int, c_void_p, c_ulong, ctypes.POINTER(c_ulong)]
+        self.ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+        self.shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(c_int)]
+        self.shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+        self.iphlpapi.GetExtendedTcpTable.argtypes = [c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL, c_ulong, c_uint, c_ulong]
+        self._cpu_last = None
+
+    def memory(self):
+        status = _MemoryStatus()
+        status.dwLength = sizeof(status)
+        self.kernel32.GlobalMemoryStatusEx(byref(status))
+        perf = _PerformanceInformation()
+        perf.cb = sizeof(perf)
+        result = dict(ram_total=status.ullTotalPhys, ram_available=status.ullAvailPhys)
+        if self.kernel32.K32GetPerformanceInfo(byref(perf), sizeof(perf)):
+            page = perf.PageSize
+            result.update(commit_total=perf.CommitTotal*page, commit_limit=perf.CommitLimit*page,
+                          commit_peak=perf.CommitPeak*page)
+        return result
+
+    def cpu(self):
+        idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+        if not self.kernel32.GetSystemTimes(byref(idle), byref(kernel), byref(user)):
+            return None
+        sample = (_filetime(idle), _filetime(kernel), _filetime(user))
+        last, self._cpu_last = self._cpu_last, sample
+        if last is None:
+            return None
+        total = (sample[1]-last[1])+(sample[2]-last[2])          # kernel time includes idle time
+        return None if total <= 0 else max(0.0, min(100.0, 100.0*(1-(sample[0]-last[0])/total)))
+
+    def listening_pids(self):
+        """{port: pid} for listening TCP sockets (IPv4 and IPv6)."""
+        result = {}
+        for family, row_size, port_offset, pid_offset in ((socket.AF_INET, 24, 8, 20), (23, 56, 36, 52)):
+            size = wintypes.DWORD(0)
+            self.iphlpapi.GetExtendedTcpTable(None, byref(size), False, family, 3, 0)   # TCP_TABLE_OWNER_PID_LISTENER
+            if not size.value:
+                continue
+            buffer = ctypes.create_string_buffer(size.value+4096)
+            size.value += 4096
+            if self.iphlpapi.GetExtendedTcpTable(buffer, byref(size), False, family, 3, 0) != 0:
+                continue
+            raw = buffer.raw
+            for index in range(int.from_bytes(raw[:4], 'little')):
+                row = 4+index*row_size
+                port = socket.ntohs(int.from_bytes(raw[row+port_offset:row+port_offset+4], 'little') & 0xFFFF)
+                result.setdefault(port, int.from_bytes(raw[row+pid_offset:row+pid_offset+4], 'little'))
+        return result
+
+    def _memory_of(self, handle):
+        counters = _ProcessMemoryCounters()
+        counters.cb = sizeof(counters)
+        if self.kernel32.K32GetProcessMemoryInfo(handle, byref(counters), sizeof(counters)):
+            return dict(working_set=counters.WorkingSetSize, working_set_peak=counters.PeakWorkingSetSize,
+                        private=counters.PrivateUsage)
+        return {}
+
+    def process(self, pid, details=False):
+        """Memory of a process; with details also image name, creation time and command line."""
+        handle = self.kernel32.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return dict(pid=pid, name=None)
+        try:
+            info = dict(pid=pid, **self._memory_of(handle))
+            if details:
+                size = wintypes.DWORD(1024)
+                name = ctypes.create_unicode_buffer(1024)
+                info['name'] = os.path.basename(name.value) if self.kernel32.QueryFullProcessImageNameW(handle, 0, name, byref(size)) else None
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if self.kernel32.GetProcessTimes(handle, *[byref(t) for t in times]):
+                    info['created'] = (_filetime(times[0])-116444736000000000)/1e7
+                info['argv'] = self._argv(handle)
+            return info
+        finally:
+            self.kernel32.CloseHandle(handle)
+
+    def _argv(self, handle):
+        size = c_ulong(0)
+        self.ntdll.NtQueryInformationProcess(handle, 60, None, 0, byref(size))     # ProcessCommandLineInformation
+        if not size.value or size.value > 1 << 20:
+            return None
+        buffer = ctypes.create_string_buffer(size.value)
+        if self.ntdll.NtQueryInformationProcess(handle, 60, buffer, size, byref(size)) != 0:
+            return None
+        text = _UnicodeString.from_buffer(buffer)
+        if not text.Buffer or not text.Length:
+            return None
+        line = ctypes.wstring_at(text.Buffer, text.Length//2)
+        count = c_int(0)
+        argv = self.shell32.CommandLineToArgvW(line, byref(count))
+        if not argv:
+            return None
+        try:
+            return [argv[i] for i in range(count.value)]
+        finally:
+            self.kernel32.LocalFree(argv)
+
+    def own(self):
+        return self._memory_of(self.kernel32.GetCurrentProcess())
+
+
+def log_file_from_argv(argv):
+    """The --log-file argument of a llama-server command line, if any."""
+    for index, arg in enumerate(argv or []):
+        if arg == '--log-file' and index+1 < len(argv):
+            return os.path.normpath(argv[index+1])
+        if arg.startswith('--log-file='):
+            return os.path.normpath(arg.split('=', 1)[1])
+    return None
+
+
+# ---------------------------------------------------------------- Windows: GPU memory counters (WDDM)
+
+if WINDOWS:
+    class _FmtValue(ctypes.Structure):
+        _fields_ = [('CStatus', wintypes.DWORD), ('largeValue', c_longlong)]
+
+    class _FmtItem(ctypes.Structure):
+        _fields_ = [('szName', c_wchar_p), ('FmtValue', _FmtValue)]
+
+
+class GpuMemoryCounters:
+    """Dedicated and shared GPU memory per adapter and per process from the 'GPU ... Memory' counters."""
+
+    PATHS = dict(adapter_dedicated='\\GPU Adapter Memory(*)\\Dedicated Usage',
+                 adapter_shared='\\GPU Adapter Memory(*)\\Shared Usage',
+                 process_dedicated='\\GPU Process Memory(*)\\Dedicated Usage',
+                 process_shared='\\GPU Process Memory(*)\\Shared Usage')
+
+    def __init__(self):
+        self.pdh = ctypes.WinDLL('pdh')
+        self.query = c_void_p()
+        if self.pdh.PdhOpenQueryW(None, None, byref(self.query)) != 0:
+            raise OSError('PdhOpenQuery failed')
+        self.counters = {}
+        for key, path in self.PATHS.items():
+            handle = c_void_p()
+            if self.pdh.PdhAddEnglishCounterW(self.query, c_wchar_p(path), None, byref(handle)) == 0:
+                self.counters[key] = handle
+        if not self.counters:
+            raise OSError('GPU memory counters are not available')
+        self.buffer = ctypes.create_string_buffer(64*1024)
+        self.pdh.PdhCollectQueryData(self.query)
+
+    def _array(self, handle):
+        size, count = wintypes.DWORD(len(self.buffer)), wintypes.DWORD(0)
+        status = self.pdh.PdhGetFormattedCounterArrayW(handle, 0x400, byref(size), byref(count), self.buffer) & 0xFFFFFFFF
+        if status == 0x800007D2:                                          # PDH_MORE_DATA: grow once
+            self.buffer = ctypes.create_string_buffer(size.value+4096)
+            size = wintypes.DWORD(len(self.buffer))
+            status = self.pdh.PdhGetFormattedCounterArrayW(handle, 0x400, byref(size), byref(count), self.buffer) & 0xFFFFFFFF
+        if status != 0:
+            return {}
+        items = ctypes.cast(self.buffer, ctypes.POINTER(_FmtItem))
+        return {items[i].szName: items[i].FmtValue.largeValue for i in range(count.value) if items[i].FmtValue.CStatus in (0, 1)}
+
+    def sample(self):
+        self.pdh.PdhCollectQueryData(self.query)
+        processes = collections.defaultdict(lambda: dict(dedicated=0, shared=0))
+        adapters = collections.defaultdict(lambda: dict(dedicated=0, shared=0))
+        for key, handle in self.counters.items():
+            scope, kind = key.split('_')
+            for name, value in self._array(handle).items():
+                if scope == 'process':
+                    match = re.match(r'pid_(\d+)_', name or '')
+                    if match:
+                        processes[int(match.group(1))][kind] += value
+                else:
+                    match = re.match(r'(luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)', name or '')
+                    if match:
+                        adapters[match.group(1)][kind] += value
+        return dict(processes=dict(processes), adapters=dict(adapters))
+
+
+# ---------------------------------------------------------------- NVIDIA GPUs (NVML)
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [('total', c_ulonglong), ('free', c_ulonglong), ('used', c_ulonglong)]
+
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [('gpu', c_uint), ('memory', c_uint)]
+
+
+THROTTLE = {0x4: 'power cap', 0x8: 'hw slowdown', 0x20: 'thermal (sw)', 0x40: 'thermal (hw)', 0x80: 'power brake'}
+
+
+class Nvml:
+    def __init__(self):
+        candidates = [os.path.join(os.environ.get('SystemRoot', 'C:\\Windows'), 'System32', 'nvml.dll'),
+                      os.path.join(os.environ.get('ProgramFiles', 'C:\\Program Files'), 'NVIDIA Corporation', 'NVSMI', 'nvml.dll'),
+                      'libnvidia-ml.so.1']
+        self.lib = None
+        for path in candidates:
+            try:
+                self.lib = (ctypes.WinDLL if WINDOWS else ctypes.CDLL)(path)
+                break
+            except OSError:
+                continue
+        if self.lib is None:
+            raise OSError('NVML not found (no NVIDIA driver)')
+        if self.lib.nvmlInit_v2() != 0:
+            raise OSError('nvmlInit failed')
+        count = c_uint()
+        self.lib.nvmlDeviceGetCount_v2(byref(count))
+        self.handles, self.names, self.slowdown = [], [], []
+        for index in range(count.value):
+            handle = c_void_p()
+            if self.lib.nvmlDeviceGetHandleByIndex_v2(index, byref(handle)) == 0:
+                self.handles.append(handle)
+        for handle in self.handles:
+            name = ctypes.create_string_buffer(96)
+            self.lib.nvmlDeviceGetName(handle, name, 96)
+            self.names.append(name.value.decode(errors='replace'))
+            self.slowdown.append(self._uint(self.lib.nvmlDeviceGetTemperatureThreshold, handle, 1))
+        self.reasons = getattr(self.lib, 'nvmlDeviceGetCurrentClocksEventReasons', None) or \
+            getattr(self.lib, 'nvmlDeviceGetCurrentClocksThrottleReasons', None)
+
+    def _uint(self, function, handle, *args):
+        value = c_uint()
+        try:
+            return value.value if function(handle, *args, byref(value)) == 0 else None
+        except (AttributeError, OSError):
+            return None
+
+    def sample(self):
+        result = []
+        for index, handle in enumerate(self.handles):
+            memory, utilization = _NvmlMemory(), _NvmlUtilization()
+            have_memory = self.lib.nvmlDeviceGetMemoryInfo(handle, byref(memory)) == 0
+            have_util = self.lib.nvmlDeviceGetUtilizationRates(handle, byref(utilization)) == 0
+            power = self._uint(self.lib.nvmlDeviceGetPowerUsage, handle)
+            limit = self._uint(self.lib.nvmlDeviceGetEnforcedPowerLimit, handle)
+            reasons = None
+            if self.reasons is not None:
+                mask = c_ulonglong()
+                if self.reasons(handle, byref(mask)) == 0:
+                    reasons = mask.value
+            result.append(dict(index=index, name=self.names[index],
+                vram_total=memory.total if have_memory else None, vram_used=memory.used if have_memory else None,
+                util=utilization.gpu if have_util else None, temperature=self._uint(self.lib.nvmlDeviceGetTemperature, handle, 0),
+                power=None if power is None else power/1000, power_limit=None if limit is None else limit/1000,
+                clock_sm=self._uint(self.lib.nvmlDeviceGetClockInfo, handle, 1), slowdown=self.slowdown[index],
+                throttle=None if reasons is None else [text for bit, text in THROTTLE.items() if reasons & bit]))
+        return result
+
+
+# ---------------------------------------------------------------- monitor: state, peaks, events, threads
+
+class Peak:
+    """A session extreme with the time it was observed (snapshot values are shown separately)."""
+
+    def __init__(self, lowest=False):
+        self.lowest = lowest
+        self.value = self.at = None
+
+    def update(self, value, now):
+        if value is None:
+            return
+        if self.value is None or (value < self.value if self.lowest else value > self.value):
+            self.value, self.at = value, now
+
+
+class Monitor:
+    """Shared state. Telemetry threads write under the lock; the display reads a snapshot."""
+
+    MACHINE_TASKS = dict(gpu=1.0, memory=1.0, own=1.0, wddm=2.0, process=2.0, ports=5.0, pi=30.0)
+
+    def __init__(self, options):
+        self.options = options
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.threads = []
+        self.started = time.monotonic()
+        self.events = collections.deque(maxlen=60)
+        self.interval = options.interval/1000
+        self.sources = []
+        for index, url in enumerate(options.llamacpp_url):
+            log = options.server_log.get(index) or options.server_log.get(urllib.parse.urlsplit(url).port)
+            self.sources.append(LlamaCppSource(url, self.interval, log, self.event))
+        self.sources += [OllamaSource(url, 2.0, self.event) for url in options.ollama_url]
+        self.gpus, self.system, self.own, self.gpu_memory = [], {}, {}, {}
+        self.processes = {}           # port -> process info
+        self.pids = {}                # port -> pid
+        self.util_series = collections.defaultdict(lambda: collections.deque(maxlen=SERIES))
+        self.cpu_series = collections.deque(maxlen=SERIES)
+        self.peaks = collections.defaultdict(Peak)
+        self.lows = collections.defaultdict(lambda: Peak(lowest=True))
+        self.temp_state = {}
+        self.throttle_seen = {}
+        self.above_warn = collections.defaultdict(float)
+        self.last_gpu_at = None
+        self.pi = PiConfig(options.pi_agent_dir) if options.pi_agent_dir else None
+        self.pi_value = None
+        self.errors = {}
+        self._own_last = None
+        self.nvml = self.windows = self.counters = None
+
+    def open_devices(self):
+        if not self.options.no_gpu:
+            try:
+                self.nvml = Nvml()
+            except (OSError, AttributeError) as error:
+                self.errors['gpu'] = str(error)
+        if WINDOWS:
+            try:
+                self.windows = WindowsSystem()
+            except (OSError, AttributeError) as error:
+                self.errors['system'] = str(error)
+            if not self.options.no_gpu:
+                try:
+                    self.counters = GpuMemoryCounters()
+                except (OSError, AttributeError) as error:
+                    self.errors['gpu_counters'] = str(error)
+
+    def event(self, now, level, text):
+        self.events.appendleft((now, level, text))
+
+    # -- machine telemetry (also fed by the demo and by tests)
+
+    def apply_gpus(self, now, gpus):
+        warn, alarm = self.options.temp_warn, self.options.temp_alarm
+        dt = 0.0 if self.last_gpu_at is None else min(5.0, now-self.last_gpu_at)
+        self.last_gpu_at = now
+        for gpu in gpus:
+            index, temp = gpu['index'], gpu.get('temperature')
+            self.util_series[index].append(gpu.get('util'))
+            self.peaks[f'temp{index}'].update(temp, now)
+            self.peaks[f'power{index}'].update(gpu.get('power'), now)
+            self.peaks[f'vram{index}'].update(gpu.get('vram_used'), now)
+            if temp is None:
+                continue
+            state = self.temp_state.get(index, 0)
+            if temp >= warn:
+                self.above_warn[index] += dt
+            new = 2 if temp >= alarm else 1 if temp >= warn else state
+            if state > 0 and temp <= warn-3:
+                new = 0
+            elif state == 2 and temp < alarm-2 and temp >= warn:
+                new = 1
+            if new > state:
+                self.event(now, 'alarm' if new == 2 else 'warn',
+                           f"GPU {index} {temp}°C ≥ {'alarm' if new == 2 else 'warning'} {alarm if new == 2 else warn}°C")
+            elif new == 0 and state > 0:
+                self.event(now, 'info', f'GPU {index} back to {temp}°C')
+            self.temp_state[index] = new
+            for reason in gpu.get('throttle') or []:
+                if reason == 'power cap':
+                    continue
+                if now-self.throttle_seen.get((index, reason), -1e9) > 300:
+                    self.event(now, 'warn', f'GPU {index} clocks reduced: {reason} at {temp}°C')
+                self.throttle_seen[(index, reason)] = now
+        self.gpus = gpus
+
+    def apply_memory(self, now, memory, cpu):
+        self.system = dict(memory, cpu=cpu)
+        self.cpu_series.append(cpu)
+        self.lows['ram_available'].update(memory.get('ram_available'), now)
+        self.peaks['commit'].update(memory.get('commit_total'), now)
+        limit, total = memory.get('commit_limit'), memory.get('commit_total')
+        if limit and total:
+            high = total/limit >= 0.9
+            if high and not self.temp_state.get('commit'):
+                self.event(now, 'warn', f'commit {gib(total)} of {gib(limit)} GiB (≥ 90 %)')
+            self.temp_state['commit'] = high
+
+    def apply_wddm(self, now, sample):
+        self.gpu_memory = sample
+        adapters = sample.get('adapters') or {}
+        adapter = max(adapters.values(), key=lambda a: a['dedicated'], default=None)
+        if adapter:
+            self.peaks['shared'].update(adapter['shared'], now)
+        for port, pid in self.pids.items():
+            usage = (sample.get('processes') or {}).get(pid)
+            if usage:
+                self.peaks[f'proc_shared{port}'].update(usage['shared'], now)
+
+    def apply_ports(self, now, ports, describe=None):
+        """Map server ports to processes; a different process on a known port is a server restart."""
+        for source in self.sources:
+            pid = ports.get(source.port)
+            old = self.pids.get(source.port)
+            if pid == old:
+                continue
+            if pid is None:
+                self.pids.pop(source.port, None)
+                self.processes.pop(source.port, None)
+                continue
+            info = describe(pid) if describe else dict(pid=pid)
+            self.pids[source.port] = pid
+            self.processes[source.port] = info
+            for key in [k for k in self.peaks if k.endswith(str(source.port)) and k.startswith('proc')]:
+                del self.peaks[key]
+            if old is not None and isinstance(source, LlamaCppSource):
+                source.on_process_change(now, old, pid)
+            if isinstance(source, LlamaCppSource) and not source.log_manual and not self.options.no_server_log:
+                path = log_file_from_argv(info.get('argv'))
+                if path:
+                    base = None
+                    if info.get('created'):
+                        base = info['created']-(time.time()-time.monotonic())
+                    source.set_log(path, base)
+
+    def apply_process(self, now, port, info):
+        known = self.processes.get(port)
+        if known is None or known.get('pid') != info.get('pid'):
+            return
+        known.update({k: v for k, v in info.items() if v is not None})
+        self.peaks[f'proc_private{port}'].update(info.get('private'), now)
+        self.peaks[f'proc_ws{port}'].update(info.get('working_set'), now)
+
+    def apply_own(self, now, cpu_seconds, memory):
+        last, self._own_last = self._own_last, (now, cpu_seconds)
+        if last and now > last[0]:
+            self.own = dict(memory, cpu=100.0*(cpu_seconds-last[1])/(now-last[0])/CPUS)
+        else:
+            self.own = dict(memory, cpu=None)
+
+    # -- threads
+
+    def start(self):
+        self.open_devices()
+        self.threads.append(threading.Thread(target=self._machine_loop, name='machine', daemon=True))
+        for source in self.sources:
+            self.threads.append(threading.Thread(target=self._source_loop, args=(source,), name=source.label, daemon=True))
+        for thread in self.threads:
+            thread.start()
+
+    def shutdown(self, timeout=1.0):
+        self.stop.set()
+        for source in self.sources:
+            source.client.close()
+        deadline = time.monotonic()+timeout
+        for thread in self.threads:
+            thread.join(max(0.0, deadline-time.monotonic()))
+
+    def _source_loop(self, source):
+        """One thread per server: a closed localhost port costs Windows about two seconds per connect."""
+        while not self.stop.is_set():
+            began = time.monotonic()
+            try:
+                raw = source.fetch(began)
+                with self.lock:
+                    source.interval = self.interval if isinstance(source, LlamaCppSource) else source.interval
+                    source.ingest(time.monotonic(), raw)
+            except Exception as error:          # never let one malformed reply end the polling thread
+                with self.lock:
+                    self.errors[source.label] = f'{type(error).__name__}: {error}'
+            self.stop.wait(max(0.05, source.next_poll(began)-time.monotonic()))
+
+    def _machine_loop(self):
+        due = {name: 0.0 for name in self.MACHINE_TASKS}
+        while not self.stop.is_set():
+            now = time.monotonic()
+            for name, period in self.MACHINE_TASKS.items():
+                if now >= due[name]:
+                    due[name] = now+period
+                    try:
+                        self._machine_task(name, now)
+                    except Exception as error:
+                        with self.lock:
+                            self.errors[name] = f'{type(error).__name__}: {error}'
+            self.stop.wait(max(0.02, min(due.values())-time.monotonic()))
+
+    def _machine_task(self, name, now):
+        if name == 'gpu' and self.nvml:
+            gpus = self.nvml.sample()
+            with self.lock:
+                self.apply_gpus(now, gpus)
+        elif name == 'memory' and self.windows:
+            memory, cpu = self.windows.memory(), self.windows.cpu()
+            with self.lock:
+                self.apply_memory(now, memory, cpu)
+        elif name == 'own':
+            memory = self.windows.own() if self.windows else {}
+            with self.lock:
+                self.apply_own(now, time.process_time(), memory)
+        elif name == 'wddm' and self.counters:
+            sample = self.counters.sample()
+            with self.lock:
+                self.apply_wddm(now, sample)
+        elif name == 'ports' and self.windows:
+            ports = self.windows.listening_pids()
+            with self.lock:
+                known = dict(self.pids)
+            details = {pid: self.windows.process(pid, details=True) for port, pid in ports.items()
+                       if port in {s.port for s in self.sources} and known.get(port) != pid}
+            with self.lock:
+                self.apply_ports(now, ports, lambda pid: details.get(pid) or dict(pid=pid))
+        elif name == 'process' and self.windows:
+            with self.lock:
+                targets = dict(self.pids)
+            infos = {port: self.windows.process(pid) for port, pid in targets.items()}
+            with self.lock:
+                for port, info in infos.items():
+                    self.apply_process(now, port, info)
+        elif name == 'pi' and self.pi:
+            value = self.pi.read()
+            with self.lock:
+                self.pi_value = value
+
+    # -- snapshot for the display
+
+    def snapshot(self, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            servers = [source.view(now) for source in self.sources]
+            processes = {port: dict(info) for port, info in self.processes.items()}
+            gpus = []
+            for gpu in self.gpus:
+                index = gpu['index']
+                peak = self.peaks.get(f'temp{index}') or Peak()
+                gpus.append(dict(gpu, util_series=list(self.util_series[index])[-40:], temp_peak=(peak.value, peak.at),
+                                 power_peak=(self.peaks.get(f'power{index}') or Peak()).value,
+                                 vram_peak=(self.peaks.get(f'vram{index}') or Peak()).value,
+                                 temp_state=self.temp_state.get(index, 0), above_warn=self.above_warn.get(index, 0.0)))
+            for port, info in processes.items():
+                info['private_peak'] = (self.peaks.get(f'proc_private{port}') or Peak()).value
+                info['shared_peak'] = (self.peaks.get(f'proc_shared{port}') or Peak()).value
+                usage = ((self.gpu_memory or {}).get('processes') or {}).get(info.get('pid'))
+                if usage:
+                    info['gpu_dedicated'], info['gpu_shared'] = usage['dedicated'], usage['shared']
+            adapters = (self.gpu_memory or {}).get('adapters') or {}
+            adapter = max(adapters.values(), key=lambda a: a['dedicated'], default=None)
+            return dict(now=now, wall_offset=self.wall_offset(), started=self.started, gpus=gpus,
+                        system=dict(self.system), own=dict(self.own), processes=processes, servers=servers,
+                        adapter=dict(adapter) if adapter else None, shared_peak=(self.peaks.get('shared') or Peak()).value,
+                        cpu_series=list(self.cpu_series)[-40:], ram_low=(self.lows['ram_available'].value, self.lows['ram_available'].at),
+                        commit_peak_session=(self.peaks.get('commit') or Peak()).value,
+                        events=list(self.events), errors=dict(self.errors), pi=self.pi_value, demo=isinstance(self, DemoMonitor),
+                        temp_warn=self.options.temp_warn, temp_alarm=self.options.temp_alarm)
+
+    def wall_offset(self):
+        return time.time()-time.monotonic()
+
+    def reset_peaks(self, now):
+        with self.lock:
+            self.peaks.clear()
+            self.lows.clear()
+            self.above_warn.clear()
+            self.util_series.clear()
+            self.cpu_series.clear()
+            for source in self.sources:
+                if isinstance(source, LlamaCppSource):
+                    source.gen_series.clear()
+                    source.prompt_series.clear()
+            self.event(now, 'info', 'peaks and graphs reset')
+
+
+# ---------------------------------------------------------------- demo: a synthetic server through the real trackers
+
+class DemoServer:
+    """Synthetic llama.cpp slot: cached-prefix requests, 256-token prompt batches, ~15 tok/s decode.
+
+    Produces /slots and /metrics data and server-log text, which go through the same parsing,
+    tracking and rendering code as live data. Deterministic for a given seed.
+    """
+
+    def __init__(self, seed=7, origin=0.0):
+        self.rng = random.Random(seed)
+        self.origin = origin
+        self.task = 4100
+        self.occupancy = 30200
+        self.requests = []
+        self.totals = dict(prompt=0, prompt_s=0.0, cached=0, gen=0, gen_s=0.0)
+        self.log_lines = []
+        self._plan(origin+1.0)
+
+    def _plan(self, start):
+        new = self.rng.choice([180, 420, 828, 1450, 2600])
+        cached = self.occupancy
+        batch_s = 256/(80.0-cached/4000)
+        batches = math.ceil(new/256)
+        prefill_s = batches*batch_s
+        output = self.rng.choice([60, 140, 260, 410])
+        request = dict(task=self.task, start=start, cached=cached, new=new, input=cached+new, batch_s=batch_s,
+                       prefill_end=start+prefill_s, output=output, rate=15.2+self.rng.random()*0.6, logged=set())
+        request['end'] = request['prefill_end']+output/request['rate']
+        request['next'] = request['end']+self.rng.choice([1.5, 3.0, 6.0])
+        self.requests.append(request)
+        self.task += self.rng.choice([60, 102, 140])
+
+    def current(self, t):
+        while self.requests[-1]['next'] <= t:
+            done = self.requests[-1]
+            self.occupancy = done['input']+done['output']-1
+            self._plan(done['next'])
+            if len(self.requests) > 4:
+                self.requests.pop(0)
+        for request in reversed(self.requests):
+            if request['start'] <= t:
+                return request
+        return None
+
+    def _log(self, request, t, text):
+        offset = t-self.origin
+        minutes, rest = divmod(offset, 60)
+        stamp = f'{int(minutes)}.{int(rest):02d}.{int(rest*1000) % 1000:03d}.000'
+        self.log_lines.append(f'{stamp} I slot  operator (): id  0 | task {request["task"]} | {text}')
+
+    def _emit_log(self, request, t):
+        logged = request['logged']
+        if 'new' not in logged:
+            logged.add('new')
+            self._log(request, request['start'], f'new prompt, n_ctx_slot = 98304, n_keep = 0, task.n_tokens = {request["input"]}')
+            self._log(request, request['start'], f'cached n_tokens = {request["cached"]}, memory_seq_rm [{request["cached"]}, end)')
+        step = 3.0
+        while request['start']+step*(len([k for k in logged if k.startswith('p')])+1) <= min(t, request['prefill_end']):
+            k = len([k for k in logged if k.startswith('p')])+1
+            logged.add(f'p{k}')
+            at = request['start']+step*k
+            done = min(request['new'], 256*int((at-request['start'])/request['batch_s']))
+            self._log(request, at, f'prompt processing, n_tokens = {done:6d}, progress = 0.99, t = {at-request["start"]:6.2f} s / '
+                      f'{done/(at-request["start"]):.2f} tokens per second')
+        prompt_ms = (request['prefill_end']-request['start'])*1000
+        if t >= request['prefill_end'] and 'sampler' not in logged:
+            logged.add('sampler')
+            self._log(request, request['prefill_end'], 'init sampler, took 3.80 ms')
+            self.totals.update(prompt=self.totals['prompt']+request['new'], prompt_s=self.totals['prompt_s']+prompt_ms/1000)
+        if t >= request['end'] and 'end' not in logged:
+            logged.add('end')
+            eval_ms = (request['end']-request['prefill_end'])*1000
+            self._log(request, request['end'], f'prompt eval time = {prompt_ms:10.2f} ms / {request["new"]:5d} tokens')
+            self._log(request, request['end'], f'       eval time = {eval_ms:10.2f} ms / {request["output"]:5d} tokens')
+            self._log(request, request['end'], f'stop processing: n_tokens = {request["input"]+request["output"]-1}, truncated = 0')
+            self.totals.update(gen=self.totals['gen']+request['output'], gen_s=self.totals['gen_s']+eval_ms/1000)
+
+    def slots(self, t):
+        """Like b12588: the batch in flight already counts in n_prompt_tokens, and a released slot
+        reports zeros except n_prompt_tokens (prompt + output, the last sampled token not kept)."""
+        request = self.current(t)
+        if request is None:
+            return [dict(id=0, n_ctx=98304, is_processing=False)]
+        for old in self.requests:
+            if old['start'] <= t:
+                self._emit_log(old, t)
+        if t >= request['end']:
+            return [dict(id=0, n_ctx=98304, speculative=False, is_processing=False, id_task=request['task'],
+                         n_prompt_tokens=request['input']+request['output']-1, n_prompt_tokens_processed=0,
+                         n_prompt_tokens_cache=0, params=dict(n_predict=3072, max_tokens=3072),
+                         next_token=[dict(has_next_token=False, n_remain=-1, n_decoded=0)])]
+        if t < request['prefill_end']:
+            processed = min(request['new'], 256*int((t-request['start'])/request['batch_s']))
+            decoded, occupancy = 0, request['cached']+min(request['new'], processed+256)
+        else:
+            processed = request['new']
+            decoded = min(request['output'], int((t-request['prefill_end'])*request['rate'])+1)
+            occupancy = request['input']+decoded
+        return [dict(id=0, n_ctx=98304, speculative=False, is_processing=True, id_task=request['task'],
+                     n_prompt_tokens=occupancy, n_prompt_tokens_processed=processed,
+                     n_prompt_tokens_cache=request['cached'], params=dict(n_predict=3072, max_tokens=3072),
+                     next_token=[dict(has_next_token=True, n_remain=3072-decoded, n_decoded=decoded)])]
+
+    def metrics(self):
+        busy = 1
+        return {'llamacpp:prompt_tokens_total': float(self.totals['prompt']), 'llamacpp:prompt_seconds_total': self.totals['prompt_s'],
+                'llamacpp:prompt_tokens_cached_total': float(self.totals['cached']),
+                'llamacpp:tokens_predicted_total': float(self.totals['gen']),
+                'llamacpp:tokens_predicted_seconds_total': self.totals['gen_s'], 'llamacpp:requests_processing': float(busy),
+                'llamacpp:requests_deferred': 0.0}
+
+    def take_log(self):
+        text, self.log_lines = '\n'.join(self.log_lines)+('\n' if self.log_lines else ''), []
+        return text.encode()
+
+
+class DemoMonitor(Monitor):
+    """Monitor fed by DemoServer and synthetic machine data on a virtual clock."""
+
+    def __init__(self, options):
+        super().__init__(options)
+        self.sources = [LlamaCppSource('http://127.0.0.1:8194', self.interval, None, self.event),
+                        LlamaCppSource('http://127.0.0.1:8193', self.interval, None, self.event),
+                        LlamaCppSource('http://127.0.0.1:8080', self.interval, None, self.event),
+                        OllamaSource('http://127.0.0.1:11434', 2.0, self.event)]
+        self.server = DemoServer(origin=-600.0)
+        self.sources[0].log = LlamaLog('demo-server.log', base_time=-600.0)
+        self.clock = self.started = -600.0
+        self.real_origin = time.monotonic()
+        self.virtual_shift = 0.0
+        self.rng = random.Random(3)
+        self.pids = {8194: 7348}
+        self.processes = {8194: dict(pid=7348, name='llama-server.exe', working_set=int(13.9*GIB), private=int(11.2*GIB))}
+        self.next = dict(slots=-600.0, gpu=-600.0, memory=-600.0, wddm=-600.0, offline=-600.0)
+
+    def open_devices(self):
+        pass
+
+    def wall_offset(self):
+        return time.time()-self.virtual_now()
+
+    def virtual_now(self):
+        return time.monotonic()-self.real_origin+self.virtual_shift
+
+    def advance(self, until):
+        """Run the synthetic sources up to virtual time `until` in their own cadences."""
+        while self.clock < until:
+            t = self.clock = min(until, min(self.next.values()))
+            with self.lock:
+                if t >= self.next['slots']:
+                    self.next['slots'] = t+self.interval
+                    llama = self.sources[0]
+                    raw = dict(at=t, slots=(200, self.server.slots(t), None), slots_received=t)
+                    if t >= llama.next_metrics:
+                        raw['metrics'] = (200, self.server.metrics(), None)
+                    if llama.props is None or t >= llama.next_props:
+                        raw['props'] = (200, dict(model_alias='example-model', model_ftype='IQ3_XXS - 3.0625 bpw', total_slots=1,
+                                                  default_generation_settings=dict(n_ctx=98304), build_info='b12588-883286076'), None)
+                    if t >= llama.next_log:
+                        data = self.server.take_log()
+                        raw['log'] = [(data, False)] if data else []
+                    llama.ingest(t, raw)
+                if t >= self.next['offline']:
+                    self.next['offline'] = t+3.0
+                    for source in self.sources[1:]:
+                        key = 'ps' if isinstance(source, OllamaSource) else 'slots'
+                        source.ingest(t, {key: (None, None, 'connection refused')})
+                if t >= self.next['gpu']:
+                    self.next['gpu'] = t+1.0
+                    self.apply_gpus(t, [self._gpu(t)])
+                    self.apply_own(t, 0.002*(t+600), dict(private=int(21.5*MIB), working_set=int(27.0*MIB)))
+                if t >= self.next['memory']:
+                    self.next['memory'] = t+1.0
+                    self.apply_memory(t, dict(ram_total=int(31.3*GIB), ram_available=int((4.4+0.6*math.sin(t/40))*GIB),
+                                              commit_total=int((38.8+0.4*math.sin(t/30))*GIB), commit_limit=int(79.3*GIB),
+                                              commit_peak=int(66.1*GIB)), 18+8*self.rng.random())
+                if t >= self.next['wddm']:
+                    self.next['wddm'] = t+2.0
+                    self.apply_wddm(t, dict(adapters={'luid_demo': dict(dedicated=int(6.6*GIB), shared=int(0.24*GIB))},
+                                            processes={7348: dict(dedicated=int(5.8*GIB), shared=int(0.21*GIB))}))
+                    self.apply_process(t, 8194, dict(pid=7348, working_set=int((13.8+0.2*math.sin(t/50))*GIB), private=int(11.2*GIB)))
+
+    def _gpu(self, t):
+        phase = self.sources[0].trackers.get(0)
+        phase = phase.phase if phase else 'idle'
+        util = {'prefill': 92, 'decode': 29, 'busy': 50}.get(phase, 3)+self.rng.randint(-3, 3)
+        hot = 22*math.exp(-((t+380)/45)**2)                              # an earlier hot spell: peak about 86 °C
+        temp = int(round(60+(4 if phase == 'prefill' else 1 if phase == 'decode' else -6)+hot+self.rng.random()))
+        power = {'prefill': 52, 'decode': 41}.get(phase, 9)+self.rng.random()*4
+        return dict(index=0, name='NVIDIA GeForce NVIDIA GPU', vram_total=int(8.0*GIB), vram_used=int(6.85*GIB),
+                    util=max(0, util), temperature=temp, power=power, power_limit=85.0, clock_sm=2760 if phase != 'idle' else 600,
+                    slowdown=87, throttle=['power cap'] if phase == 'prefill' else [])
+
+    def start(self):
+        self.advance(self.virtual_now())
+
+    def snapshot(self, now=None):
+        if now is None:
+            now = self.virtual_now()
+            self.advance(now)
+        return super().snapshot(now)
+
+    def shutdown(self, timeout=1.0):
+        self.stop.set()
+
+
+# ---------------------------------------------------------------- rendering
+
+RESET, BOLD, DIM, REVERSE = '\x1b[0m', '\x1b[1m', '\x1b[2m', '\x1b[7m'
+GREEN, YELLOW, RED, CYAN, BLUE, MAGENTA, GREY, WHITE = ('\x1b[32m', '\x1b[33m', '\x1b[31m', '\x1b[36m', '\x1b[34m',
+                                                        '\x1b[35m', '\x1b[90m', '\x1b[97m')
+SPARK = '▁▂▃▄▅▆▇█'
+ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+PHASE_STYLE = dict(prefill=(YELLOW, 'PREFILL'), decode=(GREEN, 'DECODE'), idle=(GREY, 'IDLE'),
+                   busy=(MAGENTA, 'BUSY'), unknown=(MAGENTA, 'UNKNOWN'), loading=(YELLOW, 'LOADING'))
+
+
+def visible(text):
+    return len(ANSI.sub('', text))
+
+
+def fit(text, width):
+    """Pad or cut a line with ANSI colours to exactly `width` visible characters."""
+    out, count, index = [], 0, 0
+    for match in ANSI.finditer(text):
+        chunk = text[index:match.start()]
+        if count+len(chunk) > width:
+            out.append(chunk[:width-count])
+            count = width
+            break
+        out.append(chunk)
+        count += len(chunk)
+        out.append(match.group(0))
+        index = match.end()
+    else:
+        take = text[index:][:max(0, width-count)]
+        out.append(take)
+        count += len(take)
+    return ''.join(out)+RESET+' '*max(0, width-count)
+
+
+def spread(left, right, width):
+    """Left text, right text aligned to the right edge; the right part is dropped if it does not fit."""
+    gap = width-visible(left)-visible(right)
+    return left+' '*gap+right if gap >= 2 else left
+
+
+def level(value, warn, alarm):
+    if value is None:
+        return GREY
+    return GREEN if value < warn else YELLOW if value < alarm else RED
+
+
+def bar(fraction, width, colour, marks=()):
+    if width <= 0:
+        return ''
+    if fraction is None:
+        return GREY+'·'*width+RESET
+    full = int(round(max(0.0, min(1.0, fraction))*width))
+    cells = ['█']*full+['░']*(width-full)
+    for mark in marks:
+        if mark is not None and 0 <= mark < 1:
+            cells[min(width-1, int(mark*width))] = '│'
+    return colour+''.join(cells[:full])+GREY+''.join(cells[full:])+RESET
+
+
+def spark(values, width, colour, top=None):
+    """Sparkline of the last `width` samples; None (no data) is a dim dot, 0 is blank."""
+    if width <= 0:
+        return ''
+    values = list(values)[-width:]
+    known = [v for v in values if v is not None]
+    peak = top or max(known or [0]) or 1
+    cells = []
+    for value in values:
+        if value is None:
+            cells.append(GREY+'·'+colour)
+        elif value <= 0:
+            cells.append(' ')
+        else:
+            cells.append(SPARK[max(0, min(7, int(value/peak*7.999)))])
+    return colour+' '*(width-len(values))+''.join(cells)+RESET
+
+
+def rule(title, width, colour=CYAN, right=''):
+    head = f'── {title} '
+    tail = f' {right} ──' if right else ''
+    return colour+BOLD+head+RESET+GREY+'─'*max(0, width-visible(head)-visible(tail))+tail+RESET
+
+
+class Frame:
+    """Lines with priorities. When the terminal is short, the least important lines are dropped."""
+
+    def __init__(self):
+        self.rows = []
+
+    def add(self, priority, text, group=None):
+        self.rows.append((priority, len(self.rows), text, group))
+
+    def lines(self, width, height, footer=()):
+        budget = max(0, height-len(footer))
+        keep = sorted(self.rows, key=lambda r: (r[0], r[1]))[:budget]
+        groups = collections.Counter(r[3] for r in keep if r[3] is not None and not str(r[3]).endswith(':title'))
+        keep = [r for r in keep if not (r[3] is not None and str(r[3]).endswith(':title') and not groups[str(r[3])[:-6]])]
+        body = [fit(r[2], width) for r in sorted(keep, key=lambda r: r[1])]
+        tail = [fit(text, width) for text in footer][:height]
+        return body+[' '*width]*(height-len(body)-len(tail))+tail
+
+
+def render(snap, width, height, ui=None):
+    """The whole screen as exactly `height` lines of exactly `width` visible characters."""
+    ui = ui or {}
+    width, height = max(1, width), max(1, height)
+    frame = Frame()
+    wide = width >= 96                      # GPU and System side by side
+    graph = 40 if width >= 150 else 30 if width >= 110 else 20 if width >= 80 else 10
+    now, offset = snap['now'], snap['wall_offset']
+    wall = lambda t: None if t is None else t+offset
+
+    # 1. header
+    state = f'{YELLOW}{REVERSE} PAUSED {RESET} ' if ui.get('paused') else ''
+    demo = f'{MAGENTA}{REVERSE} DEMO {RESET} ' if snap.get('demo') else ''
+    left = (f"{BOLD}InferDeck{RESET} {GREY}{VERSION}{RESET}  {clock(now+offset)}  {demo}{state}"
+            f"{GREY}up {duration(now-snap['started'])}{RESET}")
+    keys = f"{GREY}h history  e events  p pause  ? help  q quit{RESET}" if width >= 100 else f'{GREY}? help  q quit{RESET}'
+    frame.add(0, spread(left, keys, width))
+
+    servers = snap['servers']
+    online = [s for s in servers if s['state'] in ('online', 'loading')]
+    offline = [s for s in servers if s['state'] not in ('online', 'loading')]
+    busy_first = sorted(online, key=lambda s: (s['kind'] != 'llama.cpp', not any(sl['running'] for sl in s.get('slots') or [])))
+    for rank, server in enumerate(busy_first):
+        shift = rank*0.5
+        if server['kind'] == 'llama.cpp':
+            llama_panel(frame, snap, server, width, graph, shift, wall)
+        else:
+            ollama_panel(frame, server, width, shift)
+    if not servers:
+        frame.add(1, f"{GREY}no server configured (use --llamacpp-url){RESET}")
+    elif not online:
+        frame.add(1, rule('servers', width, GREY))
+        frame.add(1, f" {GREY}no inference server reachable · polling every few seconds{RESET}")
+
+    hardware_panel(frame, snap, width, wide, graph)
+    if ui.get('help'):
+        help_panel(frame, width)
+    else:
+        if ui.get('history', True):
+            history_panel(frame, snap, busy_first, width, wall)
+        if ui.get('events', True):
+            events_panel(frame, snap, width, wall)
+
+    # 7. warnings and offline servers, pinned to the bottom row
+    footer = footer_line(snap, offline, width)
+    return frame.lines(width, height, [footer] if height >= 3 else [])
+
+
+def llama_panel(frame, snap, server, width, graph, shift, wall):
+    group = f"srv{server['port']}"
+    process = snap['processes'].get(server['port']) or {}
+    title = f"{server.get('model') or 'model ?'}"
+    if server.get('quant'):
+        title += f"  {server['quant']}"
+    right = f"llama.cpp {server['label']}"
+    if server.get('n_ctx'):
+        right += f" · n_ctx {tok(server['n_ctx'])}"
+    if process.get('pid'):
+        right += f" · pid {process['pid']}"
+    log = server.get('log')
+    if log:
+        right += ' · log ' + ('on' if log['state'] == 'ok' else log['state'])
+    frame.add(1+shift, rule(title, width, MAGENTA, right if width >= 90 else ''))
+    slots = server.get('slots') or []
+    if server['state'] == 'loading':
+        frame.add(1+shift, f" {YELLOW}{REVERSE} LOADING {RESET}  model is loading")
+    if not slots and server['state'] != 'loading':
+        note = server.get('slots_status') or 'waiting for first /slots reply'
+        busy = server.get('requests_processing')
+        activity = (f"{MAGENTA}BUSY{RESET} {busy} request(s) per /metrics" if busy else
+                    f"{GREY}IDLE{RESET} per /metrics" if busy == 0 else f"{MAGENTA}phase unknown{RESET}")
+        frame.add(1+shift, f" {activity} · /slots {note}")
+    shown = sorted(slots, key=lambda s: not s['running'])
+    for index, slot in enumerate(shown):
+        if index >= 1 and not slot['running']:
+            holds = f" · holds {tok(slot['occupancy'])} tok" if slot['occupancy'] else ''
+            frame.add(4+shift+index*0.1, f" {GREY}slot {slot['id']} idle{holds}{RESET}")
+            continue
+        slot_rows(frame, snap, server, slot, width, graph, shift+index*0.2, wall, multi=len(slots) > 1, series=index == 0)
+    notes = [f"{name} {server[name+'_status']}" for name in ('slots', 'metrics')
+             if server.get(name+'_status') not in (None, 'ok') and server['state'] != 'loading']
+    if server['state'] == 'online' and server.get('sample_age') is not None and server['sample_age'] > 3:
+        pending = server.get('pending')
+        notes.append(f"slot data {server['sample_age']:.0f} s old" + (f", reply pending {pending:.0f} s" if pending else ''))
+    if notes:
+        frame.add(2+shift, f" {YELLOW}! {'; '.join(notes)}{RESET}")
+    if process:
+        frame.add(6+shift, process_line(process, width))
+
+
+def slot_rows(frame, snap, server, slot, width, graph, shift, wall, multi, series=True):
+    phase = slot['phase'] or 'unknown'
+    colour, label = PHASE_STYLE.get(phase, (MAGENTA, phase.upper()))
+    badge = f"{colour}{REVERSE}{BOLD} {label:<7} {RESET}"
+    bits = []
+    if multi:
+        bits.append(f'slot {slot["id"]}')
+    if slot['running']:
+        bits.append(f"task {slot['task']}")
+        if slot['task_elapsed'] is not None:
+            exact = slot['task_elapsed_exact']
+            bits.append(f"request {'' if exact or slot['start_seen'] else '≥ '}"
+                        f"{duration(slot['task_elapsed'], approx=not exact and slot['start_seen'])}")
+        if phase == 'decode':
+            if slot['ttft'] is not None:
+                bits.append(f"first token after {duration(slot['ttft'], approx=not slot['ttft_exact'])}")
+            if slot['decode_elapsed'] is not None:
+                bits.append(f"decoding {'≥ ' if slot['decode_elapsed_lower'] else ''}{duration(slot['decode_elapsed'])}")
+        elif phase == 'prefill' and slot['phase_elapsed'] is not None and slot['task_elapsed'] is None:
+            bits.append(f"prefill {duration(slot['phase_elapsed'])}")
+        elif phase == 'busy':
+            bits.append('phase unknown: next_token.n_decoded missing')
+        wait = slot.get('prefill_wait')
+        if phase == 'prefill' and wait is not None and wait > 6.0:
+            bits.append(f"no batch completed for {duration(wait)}")
+    elif phase == 'idle':
+        if slot['phase_elapsed'] is not None:
+            bits.append(f"for {duration(slot['phase_elapsed'])}")
+        history = server.get('history') or []
+        if history and history[0]['task'] == slot['task']:
+            row = history[0]
+            bits.append(f"last task {row['task']} {row['status']}" + (f" {clock(wall(row['end']))}" if row.get('end') is not None else ''))
+    elif phase == 'unknown':
+        bits.append('is_processing missing or invalid in /slots')
+    frame.add(1+shift, f" {badge}  " + '  ·  '.join(bits))
+
+    # 3. throughput: live (window) vs. this request vs. last completed
+    history = [row for row in server.get('history') or [] if row['status'] != 'partial']
+    last = history[0] if history else {}
+    last_decode = last.get('decode_rate') if last.get('decode_rate') is not None else server['metrics_last'].get('gen')
+    last_prefill = last.get('prefill_rate') if last.get('prefill_rate') is not None else server['metrics_last'].get('prompt')
+    decode_live = slot['decode_rate'] if phase == 'decode' else None
+    prefill_live = slot['prefill_rate'] if phase == 'prefill' else None
+    gen_series, prompt_series = server.get('gen_series') or [], server.get('prompt_series') or []
+    if not series:                          # the graphs are per server; other slots show only their numbers
+        gen_series = prompt_series = [0]*graph
+    rows = []
+    for name, live, avg, last_value, series, colour in (
+            ('decode', decode_live, slot['decode_avg'] if slot['running'] else None, last_decode, gen_series, GREEN),
+            ('prefill', prefill_live, slot['prefill_avg'] if slot['running'] else None, last_prefill, prompt_series, YELLOW)):
+        live_text = f"{BOLD}{rate_text(live):>6}{RESET}" if live is not None else f"{GREY}{'—':>6}{RESET}"
+        line = f" {name:<8}{live_text} tok/s  {spark(series, graph, colour)}"
+        extra = []
+        if avg is not None:
+            extra.append(f"request {rate_text(avg)}")
+        if last_value is not None:
+            extra.append(f"{GREY}last done{RESET} {rate_text(last_value)}")
+        if width >= 100:
+            line += '  ' + '   '.join(extra)
+        rows.append(line)
+    frame.add(2+shift, rows[0])
+    frame.add(2.2+shift, rows[1])
+
+    # 4. input, output and context
+    frame.add(3+shift, input_line(slot, phase, width))
+    frame.add(3.1+shift, context_line(snap, server, slot, width))
+
+
+def input_line(slot, phase, width):
+    if not slot['running']:
+        last = slot.get('last')
+        if not last:
+            return f" last    {GREY}no finished request seen yet{RESET}"
+        text = f" last    task {last['task']} {last['status']}: input {BOLD}{tok(last['input'])}{RESET}"
+        share = percent(last['cached'], last['input'])
+        if share is not None:
+            text += f" = {tok(last['cached'])} cached ({share:.1f}%) + {tok(last['new'])} new"
+        text += f"   output {'' if last['output_exact'] or last['output'] is None else '~'}{tok(last['output'])}"
+        if last['prefill_s'] is not None and width >= 110:
+            text += f"   prefill {duration(last['prefill_s'], approx=not last['prefill_exact'])}"
+        return text
+    cached, processed, decoded = slot['cached'], slot['processed'], slot['decoded']
+    total = slot['input']
+    parts = []
+    if total is not None and width < 100 and slot['input_basis'] == 'log' and phase == 'prefill':
+        share = percent(cached, total)
+        new_total = slot['new_total']
+        fraction = None if not new_total else (processed or 0)/new_total
+        return (f" input   {BOLD}{tok(total)}{RESET}" + (f" ({share:.0f}% cached)" if share is not None else '')
+                + f"  new {bar(fraction, 8, YELLOW)} {tok(processed)}/{tok(new_total)}")
+    if total is not None:
+        share = percent(cached, total)
+        text = f" input   {BOLD}{tok(total)}{RESET} tok = {tok(cached)} cached"
+        if share is not None:
+            text += f" ({share:.1f}%)"
+        text += f" + {tok(processed if phase != 'prefill' or slot['new_total'] is None else slot['new_total'])} new"
+        if slot['input_basis'] == 'log' and phase == 'prefill':
+            new_total = slot['new_total']
+            fraction = None if not new_total else (processed or 0)/new_total
+            text += f"   {bar(fraction, 12, YELLOW)} {tok(processed)}/{tok(new_total)}"
+            if slot['prefill_rate'] and new_total and processed is not None:
+                text += f"  ~{duration(max(0, new_total-processed)/slot['prefill_rate'])} left"
+        parts.append(text)
+    elif phase == 'prefill':
+        partial = slot['input_partial']
+        text = f" input   {BOLD}≥ {tok(partial)}{RESET} tok so far = {tok(cached)} cached + {tok(processed)} new"
+        if partial is not None and cached is not None and processed is not None and partial > cached+processed:
+            text += f" + {tok(partial-cached-processed)} in batch"
+        text += f"   {GREY}total unknown until prefill ends" + (" (no server log)" if width >= 120 else '') + RESET
+        parts.append(text)
+    else:
+        parts.append(f" input   {GREY}—{RESET}")
+    if phase in ('decode', 'busy'):
+        n_predict, remain = slot['n_predict'], slot['remain']
+        out = f"output {BOLD}{tok(decoded)}{RESET}" if decoded is not None else 'output —'
+        if n_predict is not None and n_predict > 0:
+            out += f" / max {tok(n_predict)}"
+        elif n_predict is not None and n_predict < 0:
+            out += ' / no limit'
+        if slot['running'] and remain is not None and remain >= 0:
+            longer = out+f" ({tok(remain)} left)"
+            if visible(parts[0])+3+visible(longer) <= width:
+                out = longer
+        if visible(parts[0])+3+visible(out) <= width:
+            parts.append(out)
+    return '   '.join(parts)
+
+
+def context_line(snap, server, slot, width):
+    n_ctx = slot['n_ctx'] or server.get('n_ctx')
+    used = slot['occupancy']
+    pi = snap.get('pi') or {}
+    marks = []
+    if pi.get('threshold') and n_ctx:
+        marks.append(pi['threshold']/n_ctx)
+    fraction = None if used is None or not n_ctx else used/n_ctx
+    colour = level(None if fraction is None else 100*fraction, 75, 90)
+    bar_width = 30 if width >= 110 else 16
+    text = f" context {bar(fraction, bar_width, colour, marks)} {tok(used)} / {tok(n_ctx)}"
+    if fraction is not None:
+        text += f" {colour}{100*fraction:.1f}%{RESET}"
+    if used is not None and n_ctx:
+        text += f"  free {tok(n_ctx-used)}"
+        remain = slot['remain']
+        if slot['running'] and remain is not None and remain >= 0 and width >= 100:
+            worst = used+remain
+            text += f"  {GREY}at max output{RESET} {level(100*worst/n_ctx, 75, 100)}{tok(worst)}{RESET}"
+        elif not slot['running'] and width >= 100:
+            text += f"  {GREY}(cached prefix kept for reuse){RESET}"
+    if pi and width >= 120:
+        if pi.get('error'):
+            text += f"  {GREY}Pi config: {pi['error'][:30]}{RESET}"
+        else:
+            text += f"  {GREY}Pi window {tok(pi.get('window'))}, " + (
+                f"compacts > {tok(pi['threshold'])}" if pi.get('threshold') else 'compaction off') + RESET
+    return text
+
+
+def process_line(process, width):
+    shared = process.get('gpu_shared')
+    text = f" process {process.get('name') or 'pid '+str(process.get('pid'))}  WS {gib(process.get('working_set'))} GiB" \
+           f"  private {gib(process.get('private'))} GiB"
+    if process.get('private_peak') and width >= 110:
+        text += f" {GREY}(peak {gib(process['private_peak'])}){RESET}"
+    if process.get('gpu_dedicated') is not None:
+        text += f"   GPU dedicated {gib(process['gpu_dedicated'])} GiB  shared "
+        text += f"{YELLOW if shared and shared > 512*MIB else ''}{gib(shared)} GiB{RESET}"
+        if process.get('shared_peak') and process['shared_peak'] > (shared or 0)+64*MIB and width >= 120:
+            text += f" {GREY}(peak {gib(process['shared_peak'])}){RESET}"
+    return text
+
+
+def ollama_panel(frame, server, width, shift):
+    frame.add(4+shift, rule(f"Ollama {server['label']}", width, MAGENTA))
+    if not server.get('models'):
+        frame.add(4+shift, f" {GREY}no model loaded{RESET}")
+    for index, model in enumerate(server.get('models') or []):
+        size, vram = model.get('size'), model.get('size_vram')
+        share = vram/size if size and vram is not None else None
+        frame.add(4.1+shift+index*0.01,
+                  f" {BOLD}{model.get('name')}{RESET} {GREY}{model.get('parameters') or ''} {model.get('quant') or ''}{RESET}"
+                  f"  VRAM {bar(share, 10, GREEN if share and share > 0.99 else YELLOW)} {gib(vram)}/{gib(size)} GiB"
+                  f"  ctx {tok(model.get('context'))}  unloads in {duration(model.get('expires_in'))}")
+
+
+def gpu_rows(snap, gpu, width, graph):
+    warn, alarm = snap['temp_warn'], snap['temp_alarm']
+    temp, util = gpu.get('temperature'), gpu.get('util')
+    name = gpu['name'].replace('NVIDIA GeForce ', '').replace('NVIDIA ', '')
+    rows = [(5, rule(f"GPU {gpu['index']} · {name}", width, CYAN))]
+    rows.append((6, f" util  {spark(gpu['util_series'], min(graph, 24), GREEN, 100)} {level(util, 70, 95)}"
+                    f"{'—' if util is None else f'{util:3d}%'}{RESET}  {GREY}SM {gpu.get('clock_sm') or '—'} MHz{RESET}"))
+    peak, peak_at = gpu['temp_peak']
+    tcolour = level(temp, warn, alarm)
+    text = f" temp  {tcolour}{BOLD}{'—' if temp is None else temp}°C{RESET}"
+    if peak is not None:
+        text += f"  {GREY}peak{RESET} {level(peak, warn, alarm)}{peak}°C{RESET} {GREY}{clock(None if peak_at is None else peak_at+snap['wall_offset'])}{RESET}"
+    if gpu.get('above_warn', 0) >= 1:
+        text += f"  {YELLOW}{duration(gpu['above_warn'])} ≥ {warn}°C{RESET}"
+    elif width >= 50:
+        text += f"  {GREY}warn {warn}/{alarm}" + (f" · slowdown {gpu['slowdown']}" if gpu.get('slowdown') and width >= 56 else '') + RESET
+    rows.append((5, text))
+    power, limit = gpu.get('power'), gpu.get('power_limit')
+    text = f" power {'—' if power is None else f'{power:.0f}'}" + (f"/{limit:.0f}" if limit else '') + ' W'
+    if gpu.get('power_peak') is not None:
+        text += f"  {GREY}peak {gpu['power_peak']:.0f} W{RESET}"
+    throttle = gpu.get('throttle')
+    if throttle:
+        hot = [t for t in throttle if t != 'power cap']
+        text += f"  {RED if hot else GREY}clocks limited: {', '.join(throttle)}{RESET}"
+    rows.append((5.5, text))
+    total, used = gpu.get('vram_total'), gpu.get('vram_used')
+    fraction = used/total if total and used is not None else None
+    text = f" VRAM  {bar(fraction, 12, level(None if fraction is None else 100*fraction, 90, 97))} {gib(used)}/{gib(total)} GiB"
+    adapter = snap.get('adapter')
+    if adapter is not None and len(snap['gpus']) == 1:
+        shared = adapter['shared']
+        text += f"  shared {YELLOW if shared > 512*MIB else ''}{gib(shared)} GiB{RESET}"
+        if snap.get('shared_peak') and snap['shared_peak'] > shared+64*MIB:
+            text += f" {GREY}pk {gib(snap['shared_peak'])}{RESET}"
+    rows.append((5, text))
+    return rows
+
+
+def system_rows(snap, width, graph):
+    system = snap['system']
+    rows = [(6, rule('System', width, CYAN))]
+    if not system:
+        rows.append((6, f" {GREY}{snap['errors'].get('system', 'no Windows telemetry')}{RESET}"))
+        return rows
+    cpu = system.get('cpu')
+    rows.append((7, f" CPU    {spark(snap['cpu_series'], min(graph, 24), BLUE, 100)} {level(cpu, 70, 95)}"
+                    f"{'—' if cpu is None else f'{cpu:3.0f}%'}{RESET}"))
+    total, available = system.get('ram_total'), system.get('ram_available')
+    used = None if total is None or available is None else total-available
+    fraction = used/total if total else None
+    low, low_at = snap['ram_low']
+    text = f" RAM    {bar(fraction, 12, level(None if fraction is None else 100*fraction, 85, 95))} {gib(used)}/{gib(total)} GiB  avail {gib(available)}"
+    if low is not None and width >= 52:
+        text += f"  {GREY}min {gib(low)}{RESET}"
+    rows.append((6, text))
+    commit, limit = system.get('commit_total'), system.get('commit_limit')
+    fraction = commit/limit if commit and limit else None
+    text = (f" commit {bar(fraction, 12, level(None if fraction is None else 100*fraction, 80, 92))} {gib(commit)}/{gib(limit)} GiB"
+            f"  free {gib(None if commit is None or limit is None else limit-commit)}")
+    if width >= 56:
+        text += f"  {GREY}pk {gib(snap.get('commit_peak_session'))}{RESET}"
+    rows.append((6, text))
+    own = snap.get('own') or {}
+    if own.get('private') is not None:
+        cpu_text = '—' if own.get('cpu') is None else f"{own['cpu']:.2f}"
+        rows.append((9, f" {GREY}InferDeck {cpu_text}% CPU (all cores) · {own['private']/MIB:.0f} MB private{RESET}"))
+    return rows
+
+
+def hardware_panel(frame, snap, width, wide, graph):
+    gpu_blocks = [gpu_rows(snap, gpu, (width-1)//2 if wide else width, graph) for gpu in snap['gpus']]
+    if not gpu_blocks:
+        gpu_blocks = [[(5, rule('GPU', (width-1)//2 if wide else width, CYAN)),
+                       (5, f" {GREY}no NVIDIA GPU telemetry ({snap['errors'].get('gpu', 'disabled')}){RESET}")]]
+    system = system_rows(snap, width-(width-1)//2-1 if wide else width, graph)
+    if wide:
+        left = [row for block in gpu_blocks for row in block]
+        right = system
+        left_width = (width-1)//2
+        for index in range(max(len(left), len(right))):
+            l_row = left[index] if index < len(left) else (99, '')
+            r_row = right[index] if index < len(right) else (99, '')
+            frame.add(min(l_row[0], r_row[0]), fit(l_row[1], left_width)+' '+r_row[1])
+    else:                                   # stacked: a section title is dropped when none of its rows fit
+        for number, block in enumerate(gpu_blocks+[system]):
+            for index, (priority, text) in enumerate(block):
+                frame.add(priority, text, f'hw{number}:title' if index == 0 else f'hw{number}')
+
+
+HISTORY_COLUMNS = [  # (key, title, width, minimum terminal width)
+    ('task', 'task', 6, 0), ('end', 'done', 8, 0), ('input', 'input', 7, 0), ('cached', 'cached', 6, 0),
+    ('new', 'new', 6, 0), ('prefill_s', 'prefill', 8, 0), ('prefill_rate', 'tok/s', 6, 70), ('output', 'output', 6, 0),
+    ('decode_s', 'decode', 8, 80), ('decode_rate', 'tok/s', 6, 0), ('ctx_end', 'context', 7, 100), ('status', 'status', 10, 90),
+    ('source', 'src', 7, 110)]
+
+
+def history_panel(frame, snap, servers, width, wall):
+    rows = []
+    for server in servers:
+        if server['kind'] != 'llama.cpp':
+            continue
+        for row in server.get('history') or []:
+            rows.append((server, row))
+    if not rows:
+        return
+    multi = len([s for s in servers if s['kind'] == 'llama.cpp']) > 1
+    columns = [c for c in HISTORY_COLUMNS if width >= c[3]]
+    group = 'history'
+    frame.add(8, rule('recent requests', width, CYAN, 'log/metrics = server-measured · slots = polled, ~ ±0.5 s' if width >= 110 else ''),
+              group+':title')
+    header = ' '+' '.join(f'{title:>{size}}' if key not in ('task', 'status', 'source') else f'{title:<{size}}'
+                          for key, title, size, _ in columns)
+    frame.add(8, GREY+header+RESET, group+':title')
+    for index, (server, row) in enumerate(rows[:20]):
+        cells = []
+        for key, title, size, _ in columns:
+            value = row.get(key)
+            if key == 'task':
+                text = f"{value}" if not multi else f"{server['port']}/{value}"
+                cells.append(f'{text:<{size}}')
+                continue
+            if key == 'end':
+                text = clock(wall(value)) if value is not None else '—'
+            elif key == 'cached':
+                share = percent(value, row.get('input'))
+                text = '—' if share is None else f'{share:.1f}%'
+            elif key in ('prefill_s', 'decode_s'):
+                text = duration(value, approx=not row['prefill_exact' if key == 'prefill_s' else 'decode_exact'])
+            elif key == 'output':
+                text = ('' if row['output_exact'] or value is None else '~')+tok(value)
+            elif key in ('prefill_rate', 'decode_rate'):
+                text = rate_text(value)
+            elif key == 'status':
+                colour = {'done': GREEN, 'limit': YELLOW, 'truncated': YELLOW, 'lost': RED}.get(value, GREY)
+                cells.append(f"{colour}{value:<{size}}{RESET}")
+                continue
+            elif key == 'source':
+                cells.append(f"{GREY}{value:<{size}}{RESET}")
+                continue
+            else:
+                text = tok(value)
+            cells.append(f'{text:>{size}}')
+        frame.add((8.01 if index < 6 else 9.01)+index*0.01, ' '+' '.join(cells), group)
+
+
+def events_panel(frame, snap, width, wall):
+    events = snap.get('events') or []
+    errors = snap.get('errors') or {}
+    if not events and not errors:
+        return
+    frame.add(8.5, rule('events', width, GREY), 'events:title')
+    lines = [f" {RED}{label}: {text}{RESET}" for label, text in errors.items() if label not in ('gpu', 'gpu_counters', 'system')]
+    for at, level_name, text in events[:20]:
+        colour = {'alarm': RED, 'warn': YELLOW}.get(level_name, GREY)
+        lines.append(f" {GREY}{clock(wall(at))}{RESET}  {colour}{text}{RESET}")
+    if width >= 110:                       # two events per row on wide screens
+        half = (width-1)//2
+        lines = [fit(lines[i], half)+' '+(lines[i+1] if i+1 < len(lines) else '') for i in range(0, len(lines), 2)]
+    for index, line in enumerate(lines):
+        frame.add((8.51 if index < 3 else 9.51)+index*0.001, line, 'events')
+
+
+def help_panel(frame, width):
+    lines = ['keys: q quit · p pause display · h recent requests on/off · e events on/off · r reset peaks and graphs',
+             '      + / - slot poll interval · ? this help',
+             'decode/prefill: live rate over the last ~4 s of counter changes (prompt batches are not shown as spikes)',
+             'request: average of the running request · last done: the last completed request (server log if attached)',
+             'input = cached prefix + new tokens · context = tokens held by the slot (prompt + output, not double-counted)',
+             'without the server log the total input of a running prefill is unknown and shown as "≥ so far"',
+             'peaks and minimums are since InferDeck started (or since r) · ~ marks times measured by polling']
+    frame.add(8, rule('help', width, CYAN), 'help:title')
+    for index, line in enumerate(lines):
+        frame.add(8.01+index*0.01, ' '+line, 'help')
+
+
+def footer_line(snap, offline, width):
+    parts = []
+    for gpu in snap['gpus']:
+        state, temp = gpu.get('temp_state'), gpu.get('temperature')
+        peak, peak_at = gpu['temp_peak']
+        peak_text = '' if peak is None else f"peak {peak}°C at {clock(peak_at+snap['wall_offset'])}"
+        if state:
+            parts.append(f"{RED if state == 2 else YELLOW}! GPU {gpu['index']} {temp}°C{RESET}"
+                         + (f" {GREY}({peak_text}){RESET}" if peak is not None and temp is not None and peak > temp else ''))
+        elif peak is not None and peak >= snap['temp_warn']:
+            parts.append(f"{YELLOW}GPU {gpu['index']} {peak_text}{RESET}")
+        hot = [t for t in gpu.get('throttle') or [] if t != 'power cap']
+        if hot:
+            parts.append(f"{RED}! GPU {gpu['index']} {', '.join(hot)}{RESET}")
+    system = snap['system']
+    if system.get('commit_total') and system.get('commit_limit') and system['commit_total']/system['commit_limit'] >= 0.9:
+        parts.append(f"{YELLOW}! commit {100*system['commit_total']/system['commit_limit']:.0f}%{RESET}")
+    for port, process in snap['processes'].items():
+        if (process.get('gpu_shared') or 0) > 512*MIB:
+            parts.append(f"{YELLOW}! :{port} uses {gib(process['gpu_shared'])} GiB shared GPU memory{RESET}")
+    if offline:
+        names = []
+        for server in offline:
+            local = server['label'].split(':')[0] in ('127.0.0.1', 'localhost')
+            name = f":{server['port']}" if local else server['label']
+            names.append(name if server['kind'] == 'llama.cpp' else f"{server['kind']} {name}")
+        parts.append(f"{GREY}offline: {', '.join(names)}{RESET}")
+    if not parts:
+        parts.append(f"{GREY}no warnings{RESET}")
+    return ' ' + '   '.join(parts)
+
+
+# ---------------------------------------------------------------- terminal
+
+class Screen:
+    """Writes only changed lines with absolute cursor positions; never a newline, so never a scroll."""
+
+    def __init__(self, out):
+        self.out = out
+        self.previous = None
+        self.size = None
+        self.bytes = 0
+
+    def draw(self, lines, size):
+        parts = []
+        if size != self.size or self.previous is None or len(self.previous) != len(lines):
+            parts.append('\x1b[0m\x1b[2J')
+            self.previous = [None]*len(lines)
+            self.size = size
+        for row, line in enumerate(lines):
+            if self.previous[row] != line:
+                parts.append(f'\x1b[{row+1};1H{line}')
+        self.previous = list(lines)
+        if parts:
+            text = ''.join(parts)
+            self.out.write(text)
+            self.out.flush()
+            self.bytes += len(text)
+        return len(parts)
+
+
+class Terminal:
+    def __init__(self):
+        self.input = None
+        self.console = False
+        self.saved_modes = []
+
+    def __enter__(self):
+        if WINDOWS:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetConsoleOutputCP(65001)
+            handle = kernel32.GetStdHandle(-11)
+            mode = wintypes.DWORD()
+            if kernel32.GetConsoleMode(handle, byref(mode)):
+                self.saved_modes.append((handle, mode.value))
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)      # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            self.input = kernel32.GetStdHandle(-10)
+            self.console = bool(kernel32.GetConsoleMode(self.input, byref(mode)))
+        try:
+            sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError):
+            pass
+        sys.stdout.write('\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J')            # alternate screen, no cursor, no autowrap
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, *exc):
+        sys.stdout.write(RESET+'\x1b[?7h\x1b[?25h\x1b[?1049l')
+        sys.stdout.flush()
+        if WINDOWS:
+            for handle, mode in self.saved_modes:
+                ctypes.windll.kernel32.SetConsoleMode(handle, mode)
+
+    def wait_key(self, seconds):
+        """Wait up to `seconds` for a key; returns the character or None. Sleeps without polling."""
+        deadline = time.monotonic()+seconds
+        if not (WINDOWS and self.console):
+            time.sleep(max(0.0, seconds))
+            return None
+        import msvcrt
+        kernel32 = ctypes.windll.kernel32
+        while True:
+            if msvcrt.kbhit():
+                char = msvcrt.getwch()
+                if char in ('\x00', '\xe0'):            # arrow and function keys
+                    msvcrt.getwch()
+                    return None
+                return char
+            left = deadline-time.monotonic()
+            if left <= 0:
+                return None
+            if kernel32.WaitForSingleObject(self.input, int(left*1000)+1) == 0 and not msvcrt.kbhit():
+                kernel32.FlushConsoleInputBuffer(self.input)    # focus, mouse, resize or key-up events only
+
+
+def terminal_size(options):
+    size = shutil.get_terminal_size((options.width or 120, options.height or 30))
+    return (options.width or size.columns), (options.height or size.lines)
+
+
+def run(monitor, options):
+    monitor.start()
+    ui = dict(paused=False, history=True, events=True, help=False)
+    frozen = None
+    frame_seconds = 1/options.fps
+    with Terminal() as terminal:
+        screen = Screen(sys.stdout)
+        try:
+            while True:
+                began = time.monotonic()
+                size = terminal_size(options)
+                snap = frozen if ui['paused'] and frozen else monitor.snapshot()
+                screen.draw(render(snap, size[0], size[1], ui), size)
+                key = terminal.wait_key(max(0.0, frame_seconds-(time.monotonic()-began)))
+                if key in ('q', 'Q', '\x1b', '\x03'):
+                    break
+                if key in ('p', 'P', ' '):
+                    ui['paused'] = not ui['paused']
+                    frozen = monitor.snapshot() if ui['paused'] else None
+                elif key in ('h', 'H'):
+                    ui['history'] = not ui['history']
+                elif key in ('e', 'E'):
+                    ui['events'] = not ui['events']
+                elif key == '?':
+                    ui['help'] = not ui['help']
+                elif key in ('r', 'R'):
+                    monitor.reset_peaks(time.monotonic())
+                elif key in ('+', '-'):
+                    step = 0.1 if key == '+' else -0.1
+                    monitor.interval = round(max(0.25, min(5.0, monitor.interval+step)), 2)
+                    monitor.event(time.monotonic(), 'info', f'slot poll interval {monitor.interval*1000:.0f} ms')
+        except KeyboardInterrupt:
+            pass
+        finally:
+            monitor.shutdown()
+
+
+def once(monitor, options):
+    """Collect briefly, print one frame (plain text unless --color) and exit."""
+    if isinstance(monitor, DemoMonitor):
+        monitor.virtual_shift = options.demo_at-(time.monotonic()-monitor.real_origin)
+        snap = monitor.snapshot()
+    else:
+        monitor.start()
+        time.sleep(options.collect)
+        snap = monitor.snapshot()
+        monitor.shutdown(0.2)
+    width, height = options.width or 120, options.height or 30
+    lines = render(snap, width, height, dict(history=True, events=True))
+    text = '\n'.join(line if options.color else ANSI.sub('', line).rstrip() for line in lines)
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    except (AttributeError, ValueError):
+        pass
+    print(text)
+
+
+def parse_server_logs(values):
+    """--server-log [PORT=]PATH: PORT selects the server, otherwise the n-th --llamacpp-url."""
+    result = {}
+    for index, value in enumerate(values or []):
+        port, _, path = value.partition('=')
+        if path and port.isdigit():
+            result[int(port)] = path
+        else:
+            result[index] = value
+    return result
+
+
+def main(argv=None):
+    options = parse_options(argv)
+    monitor = DemoMonitor(options) if options.demo else Monitor(options)
+    (once if options.once else run)(monitor, options)
+
+
+def parse_options(argv=None):
+    parser = argparse.ArgumentParser(prog='inferdeck', description=__doc__.split('\n\n')[0])
+    parser.add_argument('--llamacpp-url', action='append', help='llama.cpp server base URL; repeatable '
+                        '(default: http://127.0.0.1:8080, :8193 and :8194)')
+    parser.add_argument('--ollama-url', action='append', help='Ollama base URL; repeatable (default http://127.0.0.1:11434)')
+    parser.add_argument('--no-ollama', action='store_true', help='do not poll Ollama')
+    parser.add_argument('--no-gpu', action='store_true', help='disable GPU telemetry (NVML and GPU memory counters)')
+    parser.add_argument('--server-log', action='append', metavar='[PORT=]PATH',
+                        help='llama-server log file for exact request facts; found automatically from --log-file')
+    parser.add_argument('--no-server-log', action='store_true', help='do not read llama-server log files')
+    parser.add_argument('--pi-agent-dir', help="Pi agent directory: shows Pi's context window and compaction threshold")
+    parser.add_argument('--interval', type=int, default=500, help='llama.cpp /slots poll interval in ms (250..5000, default 500)')
+    parser.add_argument('--fps', type=float, default=4.0, help='screen refresh rate (1..10, default 4)')
+    parser.add_argument('--temp-warn', type=int, default=80, help='GPU temperature warning in °C (default 80)')
+    parser.add_argument('--temp-alarm', type=int, default=85, help='GPU temperature alarm in °C (default 85)')
+    parser.add_argument('--demo', action='store_true', help='synthetic data, no GPU or server needed')
+    parser.add_argument('--demo-at', type=float, default=21.0, help='virtual second of the demo shown by --once')
+    parser.add_argument('--once', action='store_true', help='print one frame and exit (for scripts and logs)')
+    parser.add_argument('--collect', type=float, default=3.0, help='seconds of live collection before --once prints')
+    parser.add_argument('--color', action='store_true', help='keep ANSI colours with --once')
+    parser.add_argument('--width', type=int, help='frame width (default: terminal width)')
+    parser.add_argument('--height', type=int, help='frame height (default: terminal height)')
+    parser.add_argument('--version', action='version', version=f'InferDeck {VERSION}')
+    options = parser.parse_args(argv)
+    options.interval = max(250, min(5000, options.interval))
+    options.fps = max(1.0, min(10.0, options.fps))
+    options.server_log = parse_server_logs(options.server_log)
+    options.llamacpp_url = options.llamacpp_url or ['http://127.0.0.1:8080', 'http://127.0.0.1:8193', 'http://127.0.0.1:8194']
+    options.ollama_url = [] if options.no_ollama else (options.ollama_url or ['http://127.0.0.1:11434'])
+    return options
+
+
+if __name__ == '__main__':
+    main()

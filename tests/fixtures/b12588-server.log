@@ -1,0 +1,26 @@
+24.32.794.816 I slot  operator (): id  0 | task 23264 | new prompt, n_ctx_slot = 98304, n_keep = 0, task.n_tokens = 50220
+24.32.794.834 I slot  operator (): id  0 | task 23264 | cached n_tokens = 49734, memory_seq_rm [49734, end)
+24.36.241.695 I slot print_timing: id  0 | task 23264 | prompt processing, n_tokens =    256, progress = 1.00, t =   3.45 s / 74.27 tokens per second
+24.36.241.696 I slot  operator (): id  0 | task 23264 | cached n_tokens = 49990, memory_seq_rm [49990, end)
+24.37.743.030 I slot print_timing: id  0 | task 23264 | prompt processing, n_tokens =    354, progress = 1.00, t =   4.95 s / 71.54 tokens per second
+24.37.743.031 I slot  operator (): id  0 | task 23264 | cached n_tokens = 50088, memory_seq_rm [50088, end)
+24.39.433.090 I slot print_timing: id  0 | task 23264 | prompt processing, n_tokens =    482, progress = 1.00, t =   6.64 s / 72.61 tokens per second
+24.39.433.092 I slot  operator (): id  0 | task 23264 | cached n_tokens = 50216, memory_seq_rm [50216, end)
+24.39.439.522 I slot init_sampler: id  0 | task 23264 | init sampler, took 6.40 ms, tokens: text = 50220, total = 50220
+24.50.911.908 I slot print_timing: id  0 | task 23264 | prompt eval time =    6958.67 ms /   486 tokens (   14.32 ms per token,    69.84 tokens per second)
+24.50.911.910 I slot print_timing: id  0 | task 23264 |        eval time =   11158.39 ms /   162 tokens (   69.31 ms per token,    14.43 tokens per second)
+24.50.913.175 I slot      release: id  0 | task 23264 | stop processing: n_tokens = 50381, truncated = 0
+24.51.450.570 I slot  operator (): id  0 | task 23665 | new prompt, n_ctx_slot = 98304, n_keep = 0, task.n_tokens = 51279
+24.51.450.589 I slot  operator (): id  0 | task 23665 | cached n_tokens = 50381, memory_seq_rm [50381, end)
+24.54.832.745 I slot print_timing: id  0 | task 23665 | prompt processing, n_tokens =    256, progress = 0.99, t =   3.38 s / 75.69 tokens per second
+24.54.832.746 I slot  operator (): id  0 | task 23665 | cached n_tokens = 50637, memory_seq_rm [50637, end)
+24.58.151.350 I slot print_timing: id  0 | task 23665 | prompt processing, n_tokens =    512, progress = 0.99, t =   6.70 s / 76.41 tokens per second
+24.58.151.352 I slot  operator (): id  0 | task 23665 | cached n_tokens = 50893, memory_seq_rm [50893, end)
+25.01.579.768 I slot print_timing: id  0 | task 23665 | prompt processing, n_tokens =    766, progress = 1.00, t =  10.13 s / 75.62 tokens per second
+25.01.579.769 I slot  operator (): id  0 | task 23665 | cached n_tokens = 51147, memory_seq_rm [51147, end)
+25.03.326.115 I slot print_timing: id  0 | task 23665 | prompt processing, n_tokens =    894, progress = 1.00, t =  11.88 s / 75.28 tokens per second
+25.03.326.117 I slot  operator (): id  0 | task 23665 | cached n_tokens = 51275, memory_seq_rm [51275, end)
+25.03.331.380 I slot init_sampler: id  0 | task 23665 | init sampler, took 5.24 ms, tokens: text = 51279, total = 51279
+26.00.576.270 I slot print_timing: id  0 | task 23665 | prompt eval time =   12204.28 ms /   898 tokens (   13.59 ms per token,    73.58 tokens per second)
+26.00.576.273 I slot print_timing: id  0 | task 23665 |        eval time =   56921.39 ms /   829 tokens (   68.75 ms per token,    14.55 tokens per second)
+26.00.578.229 I slot      release: id  0 | task 23665 | stop processing: n_tokens = 52107, truncated = 0

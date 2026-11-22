@@ -1,0 +1,30 @@
+InferDeck 0.3.0  12:52:31   DEMO  up 10:21                                  h history  e events  p pause  ? help  q quit
+── example-model  IQ3_XXS ─────────────────────────────── llama.cpp 127.0.0.1:8194 · n_ctx 98'304 · pid 7348 · log on ──
+  PREFILL   task 5662  ·  request 33 s
+ decode       — tok/s                                  last done 15.2
+ prefill   68.3 tok/s  ██████████████████████████████  request 62.1   last done 63.4
+ input   55'750 tok = 53'150 cached (95.3%) + 2'600 new   █████████░░░ 2'048/2'600  ~8.1 s left
+ context █████████████████░░░░░░░░░░░░░ 55'454 / 98'304 56.4%  free 42'850  at max output 58'526
+ process llama-server.exe  WS 13.9 GiB  private 11.2 GiB (peak 11.2)   GPU dedicated 5.8 GiB  shared 0.2 GiB
+── GPU 0 · NVIDIA GPU ──────────────────────────── ── System ──────────────────────────────────────────────────
+ util  ████████████████████████  91%  SM 2760 MHz            CPU    ▂▂▂▂▃▃▂▂▂▂▃▂▃▂▂▃▂▂▂▂▂▂▂▂  18%
+ temp  64°C  peak 87°C 12:45:46  48 s ≥ 80°C                 RAM    ██████████░░ 26.6/31.3 GiB  avail 4.7  min 3.8
+ power 54/85 W  peak 56 W  clocks limited: power cap         commit ██████░░░░░░ 39.1/79.3 GiB  free 40.2  pk 39.2
+ VRAM  ██████████░░ 6.8/8.0 GiB  shared 0.2 GiB              InferDeck 0.01% CPU (all cores) · 22 MB private
+── recent requests ───────────────────────────────────────── log/metrics = server-measured · slots = polled, ~ ±0.5 s ──
+ task       done   input cached    new  prefill  tok/s output   decode  tok/s context status     src
+ 5602   12:51:52  52'741  97.3%  1'450     23 s   63.4    410     27 s   15.2  53'150 done       log
+ 5542   12:50:59  50'882  94.9%  2'600     41 s   62.7    410     27 s   15.3  51'291 done       log
+ 5482   12:49:49  47'873  98.3%    828     15 s   55.2    410     27 s   15.4  48'282 done       log
+ 5380   12:49:01  46'986  99.1%    420    7.5 s   56.1     60    3.9 s   15.5  47'045 done       log
+ 5240   12:48:49  46'307  96.9%  1'450     22 s   64.9    260     17 s   15.4  46'566 done       log
+ 5100   12:48:06  44'448  94.2%  2'600     40 s   64.2    410     26 s   15.7  44'857 done       log
+ 4960   12:46:57  41'789  99.6%    180    3.7 s   48.9     60    3.9 s   15.6  41'848 done       log
+ 4820   12:46:43  41'470  99.6%    180    3.7 s   49.0    140    9.1 s   15.4  41'609 done       log
+ 4760   12:46:24  41'031  99.6%    180    3.7 s   49.1    260     17 s   15.5  41'290 done       log
+ 4620   12:46:02  40'712  93.6%  2'600     40 s   65.1    140    9.1 s   15.4  40'851 done       log
+── events ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ 12:46:17  GPU 0 back to 77°C                                12:46:04  GPU 0 84°C ≥ warning 80°C
+ 12:46:03  GPU 0 back to 75°C                                12:45:36  GPU 0 85°C ≥ alarm 85°C
+ 12:45:23  GPU 0 80°C ≥ warning 80°C                         12:42:10  llama.cpp 127.0.0.1:8194 online
+ GPU 0 peak 87°C at 12:45:46   offline: :8193, :8080, Ollama :11434

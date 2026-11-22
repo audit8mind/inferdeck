@@ -1,0 +1,30 @@
+[1mInferDeck[0m [90m0.3.0[0m  12:52:32  [35m[7m DEMO [0m [90mup 10:40[0m                                  [90mh history  e events  p pause  ? help  q quit[0m[0m
+[35m[1m── example-model  IQ3_XXS [0m[90m─────────────────────────────── llama.cpp 127.0.0.1:8194 · n_ctx 98'304 · pid 7348 · log on ──[0m[0m
+ [32m[7m[1m DECODE  [0m  task 5662  ·  request 52 s  ·  first token after 42 s  ·  decoding 10 s[0m                                     
+ decode  [1m  15.2[0m tok/s  [32m                    ██████████[0m  request 15.4   [90mlast done[0m 15.2[0m                                    
+ prefill [90m     —[0m tok/s  [33m███████████████████           [0m  request 61.6   [90mlast done[0m 63.4[0m                                    
+ input   [1m55'750[0m tok = 53'150 cached (95.3%) + 2'600 new   output [1m159[0m / max 3'072 (2'913 left)[0m                           
+ context [32m█████████████████[90m░░░░░░░░░░░░░[0m 55'909 / 98'304 [32m56.9%[0m  free 42'395  [90mat max output[0m [32m58'822[0m[0m                        
+ process llama-server.exe  WS 13.9 GiB  private 11.2 GiB [90m(peak 11.2)[0m   GPU dedicated 5.8 GiB  shared 0.2 GiB[0m[0m            
+[36m[1m── GPU 0 · NVIDIA GPU [0m[90m────────────────────────────[0m[0m [36m[1m── System [0m[90m──────────────────────────────────────────────────[0m[0m
+ util  [32m█████████████▃▃▃▃▃▃▃▃▃▃▃[0m [32m 27%[0m  [90mSM 2760 MHz[0m[0m            CPU    [34m▂▂▂▂▂▂▂▂▂▂▂▂▂▃▂▃▂▂▂▂▃▂▂▂[0m [32m 23%[0m[0m                       
+ temp  [32m[1m62°C[0m  [90mpeak[0m [31m87°C[0m [90m12:45:28[0m  [33m48 s ≥ 80°C[0m[0m                 RAM    [32m██████████[90m░░[0m 26.4/31.3 GiB  avail 4.9  [90mmin 3.8[0m[0m      
+ power 44/85 W  [90mpeak 56 W[0m[0m                                    commit [32m██████[90m░░░░░░[0m 39.2/79.3 GiB  free 40.1  [90mpk 39.2[0m[0m      
+ VRAM  [32m██████████[90m░░[0m 6.8/8.0 GiB  shared 0.2 GiB[0m[0m              [90mInferDeck 0.01% CPU (all cores) · 22 MB private[0m[0m            
+[36m[1m── recent requests [0m[90m───────────────────────────────────────── log/metrics = server-measured · slots = polled, ~ ±0.5 s ──[0m[0m
+[90m task       done   input cached    new  prefill  tok/s output   decode  tok/s context status     src    [0m[0m                
+ 5602   12:51:34  52'741  97.3%  1'450     23 s   63.4    410     27 s   15.2  53'150 [32mdone      [0m [90mlog    [0m[0m                
+ 5542   12:50:41  50'882  94.9%  2'600     41 s   62.7    410     27 s   15.3  51'291 [32mdone      [0m [90mlog    [0m[0m                
+ 5482   12:49:32  47'873  98.3%    828     15 s   55.2    410     27 s   15.4  48'282 [32mdone      [0m [90mlog    [0m[0m                
+ 5380   12:48:44  46'986  99.1%    420    7.5 s   56.1     60    3.9 s   15.5  47'045 [32mdone      [0m [90mlog    [0m[0m                
+ 5240   12:48:31  46'307  96.9%  1'450     22 s   64.9    260     17 s   15.4  46'566 [32mdone      [0m [90mlog    [0m[0m                
+ 5100   12:47:49  44'448  94.2%  2'600     40 s   64.2    410     26 s   15.7  44'857 [32mdone      [0m [90mlog    [0m[0m                
+ 4960   12:46:39  41'789  99.6%    180    3.7 s   48.9     60    3.9 s   15.6  41'848 [32mdone      [0m [90mlog    [0m[0m                
+ 4820   12:46:26  41'470  99.6%    180    3.7 s   49.0    140    9.1 s   15.4  41'609 [32mdone      [0m [90mlog    [0m[0m                
+ 4760   12:46:07  41'031  99.6%    180    3.7 s   49.1    260     17 s   15.5  41'290 [32mdone      [0m [90mlog    [0m[0m                
+ 4620   12:45:45  40'712  93.6%  2'600     40 s   65.1    140    9.1 s   15.4  40'851 [32mdone      [0m [90mlog    [0m[0m                
+[90m[1m── events [0m[90m──────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m[0m
+ [90m12:45:59[0m  [90mGPU 0 back to 77°C[0m[0m                                [90m12:45:46[0m  [33mGPU 0 84°C ≥ warning 80°C[0m[0m                        
+ [90m12:45:45[0m  [90mGPU 0 back to 75°C[0m[0m                                [90m12:45:18[0m  [31mGPU 0 85°C ≥ alarm 85°C[0m[0m                          
+ [90m12:45:05[0m  [33mGPU 0 80°C ≥ warning 80°C[0m[0m                         [90m12:41:52[0m  [90mllama.cpp 127.0.0.1:8194 online[0m[0m                  
+ [33mGPU 0 peak 87°C at 12:45:28[0m   [90moffline: :8193, :8080, Ollama :11434[0m[0m                                                     
