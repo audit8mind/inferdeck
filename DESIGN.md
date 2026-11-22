@@ -181,3 +181,27 @@ CPU, port → PID with image name, command line and creation time, GPU memory co
 Not verified: the interactive mode in a visible Windows Terminal window (that would need a window on
 a desktop session). It ran headless for 150 s in every measurement, writing the alternate-screen,
 autowrap-off and cursor-addressed output that the tests check line by line.
+
+## 9. 0.3.1: retro LED digits
+
+0.2.0 showed the generation rate in large block digits; 0.3.0 dropped them for the compact rate rows.
+0.3.1 brings them back without giving up the calm board:
+
+* **Same number as the rows.** The digits show the already smoothed live rate of the current phase
+  (decode green, prefill yellow) or, while idle, the last completed request in grey. They never use
+  per-poll deltas, so they change no faster than the row beside them.
+* **Fixed field.** `888.8` is always 16 columns and 3 rows; values from 1 000 tok/s show four evenly
+  spaced digits in the same field, so nothing to the right moves. The decimal point sits half a row
+  below the baseline and cannot merge with a bottom bar.
+* **Ghost segments** (`38;5;235`, just above the background) only in terminal output; `--once` without
+  `--color` prints the lit segments alone so the digits stay readable in logs.
+* **Only where there is room:** from 100 × 24 characters on, first slot only.
+
+Cost, measured with the demo snapshot at 120 × 30 (2 000 frames, after warm-up):
+
+| Version | render per frame | at 4 FPS | full frame |
+| --- | --- | --- | --- |
+| 0.3.0 | 0.317 ms | 0.13 % of one core | 5 439 bytes |
+| 0.3.1 | 0.350 ms | 0.14 % of one core | 5 686 bytes |
+
+The screen still writes only changed lines, so the digits cost output only when the rate changes.

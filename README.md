@@ -1,4 +1,4 @@
-# InferDeck 0.3
+# InferDeck 0.3.1
 
 A compact terminal monitor for local LLM inference on Windows: what the llama.cpp server is doing
 right now, how much of each prompt comes from the cache, how fast prefill and decode run, how full the
@@ -17,11 +17,12 @@ Keys: `q` quit · `p` pause the display · `h` recent requests on/off · `e` eve
 ## What the screen shows (120 × 30)
 
 ```
-InferDeck 0.3.0  12:35:29  up 10:40                                       h history  e events  p pause  ? help  q quit
+InferDeck 0.3.1  12:35:29  up 10:40                                       h history  e events  p pause  ? help  q quit
 ── example-model  IQ3_XXS ─────────────────────────────── llama.cpp 127.0.0.1:8194 · n_ctx 98'304 · pid 7348 · log on ──
   DECODE    task 5662  ·  request 52 s  ·  first token after 42 s  ·  decoding 10 s
- decode    15.2 tok/s                      ██████████  request 15.4   last done 15.2
- prefill      — tok/s  ███████████████████             request 61.6   last done 63.4
+       █ █▀▀  ▀▀█  decode    15.2 tok/s                      ██████████  request 15.4   last done 15.2
+       █ ▀▀█  █▀▀  prefill      — tok/s  ███████████████████             request 61.6   last done 63.4
+       ▀ ▀▀▀▄ ▀▀▀  DECODE tok/s · live
  input   55'750 tok = 53'150 cached (95.3%) + 2'600 new   output 159 / max 3'072 (2'913 left)
  context █████████████████░░░░░░░░░░░░░ 55'909 / 98'304 56.9%  free 42'395  at max output 58'822
  process llama-server.exe  WS 13.9 GiB  private 11.2 GiB (peak 11.2)   GPU dedicated 5.8 GiB  shared 0.2 GiB
@@ -53,6 +54,7 @@ or scrolls.
 | `output` | `next_token.n_decoded` against `n_predict`. |
 | `context` | `n_prompt_tokens`, which in llama.cpp is the slot's token count (prompt **and** output). It is not added to the output again. |
 | `decode` / `prefill` live | Rate of the token counters over the last ~4–5 s of *counter changes*. Prompt batches (e.g. 256 tokens every 3.3 s) read as ~78 tok/s, not as alternating 0 and 512 tok/s. A stall pulls the rate down instead of freezing it. |
+| LED digits (0.3.1) | The live rate of the current phase in retro seven-segment digits: green decode, yellow prefill, grey = last request while idle. They show the same smoothed number as the row beside them, so they stay as calm as the rows. In a terminal the unlit segments glow faintly as a ghost `888.8`; `--once` without `--color` prints only the lit segments. Shown from 100 × 24 characters on; smaller terminals keep the compact rows. |
 | `request` | Average of the running request. |
 | `last done` / history | Per completed request. `src log`: from the server log (exact). `src metrics`: from `/metrics` counter deltas, exact when one request ended in the 2-s scrape window. `src slots`: from polling, durations marked `~` (±0.5 s). |
 | `first token after` | Prefill time of the running request (server log or `/metrics` when available, otherwise observed). |

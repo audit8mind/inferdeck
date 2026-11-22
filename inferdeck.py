@@ -26,7 +26,7 @@ import time
 import urllib.parse
 from ctypes import byref, c_double, c_int, c_longlong, c_size_t, c_uint, c_ulong, c_ulonglong, c_ushort, c_void_p, c_wchar_p, sizeof
 
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 WINDOWS = sys.platform == 'win32'
 if WINDOWS:
     from ctypes import wintypes
@@ -1878,6 +1878,65 @@ def bar(fraction, width, colour, marks=()):
     return colour+''.join(cells[:full])+GREY+''.join(cells[full:])+RESET
 
 
+# Retro LED digits: 3x5 pixel glyphs drawn with half blocks, three terminal rows high.
+# Unlit segments of a ghost "8" stay faintly visible, like an old seven-segment display.
+LED_GHOST, LED_GHOST_BG = '\x1b[38;5;235m', '\x1b[48;5;235m'   # barely above the background
+LED_FONT = {
+    '0': ('###', '#.#', '#.#', '#.#', '###'), '1': ('..#', '..#', '..#', '..#', '..#'),
+    '2': ('###', '..#', '###', '#..', '###'), '3': ('###', '..#', '###', '..#', '###'),
+    '4': ('#.#', '#.#', '###', '..#', '..#'), '5': ('###', '#..', '###', '..#', '###'),
+    '6': ('###', '#..', '###', '#.#', '###'), '7': ('###', '..#', '..#', '..#', '..#'),
+    '8': ('###', '#.#', '###', '#.#', '###'), '9': ('###', '#.#', '###', '..#', '###'),
+    ' ': ('...', '...', '...', '...', '...')}
+# The decimal point sits half a row below the digits' baseline so it never merges with a bottom bar.
+LED_DOT, LED_DOT_OFF = ('.', '.', '.', '.', '.', '#'), ('.', '.', '.', '.', '.', '.')
+LED_WIDTH = 16                              # visible width of the fixed "888.8" field
+
+
+def _led_cell(top, bottom, colour):
+    """One terminal cell from two pixels; each pixel is 'on', 'ghost' or 'off'."""
+    if top == 'on' and bottom == 'on':
+        return colour+'█'
+    if top == 'on':
+        return colour+(LED_GHOST_BG if bottom == 'ghost' else '')+'▀'+RESET
+    if bottom == 'on':
+        return colour+(LED_GHOST_BG if top == 'ghost' else '')+'▄'+RESET
+    ghost = {('ghost', 'ghost'): '█', ('ghost', 'off'): '▀', ('off', 'ghost'): '▄'}.get((top, bottom))
+    return LED_GHOST+ghost+RESET if ghost else ' '
+
+
+def _led_glyph(lit, ghost, colour):
+    """Three rows for one glyph given its lit and ghost bitmaps (5 pixel rows, or 6 with the sixth below the baseline)."""
+    lit, ghost = [tuple(b)+('.'*len(b[0]),)*(6-len(b)) for b in (lit, ghost)]
+    pixels = [[('on' if lit[r][c] == '#' else 'ghost' if ghost[r][c] == '#' else 'off')
+               for c in range(len(lit[0]))] for r in range(6)]
+    return [''.join(_led_cell(pixels[2*row][c], pixels[2*row+1][c], colour) for c in range(len(lit[0])))
+            for row in range(3)]
+
+
+def led_number(value, colour, ghost=True):
+    """A rate in a fixed '888.8' LED field (16 columns, 3 rows); None shows an unlit display.
+    Without `ghost` (plain-text output) unlit segments are blank so the digits stay readable."""
+    if value is None:
+        chars, dot = '    ', False
+    elif value < 999.95:                    # still fits as 'ddd.d' after rounding
+        text = f'{max(0.0, value):5.1f}'
+        chars, dot = text[:3]+text[4], True
+    else:
+        chars, dot = f'{min(int(round(value)), 9999):4d}', False
+    shadow, shadow_dot = (LED_FONT['8'], LED_DOT) if ghost else (LED_FONT[' '], LED_DOT_OFF)
+    glyphs = [_led_glyph(LED_FONT[c], shadow, colour) for c in chars]
+    point = _led_glyph(LED_DOT if dot else LED_DOT_OFF, shadow_dot, colour)
+    if value is not None and not dot:       # four even digits, right-aligned in the same 16 columns
+        order = [' ', glyphs[0], ' ', glyphs[1], ' ', glyphs[2], ' ', glyphs[3]]
+    else:
+        order = [glyphs[0], ' ', glyphs[1], ' ', glyphs[2], point, ' ', glyphs[3]]
+    rows = []
+    for row in range(3):
+        rows.append(''.join(part if isinstance(part, str) else part[row] for part in order))
+    return [BOLD+row+RESET for row in rows]
+
+
 def spark(values, width, colour, top=None):
     """Sparkline of the last `width` samples; None (no data) is a dim dot, 0 is blank."""
     if width <= 0:
@@ -1946,7 +2005,7 @@ def render(snap, width, height, ui=None):
     for rank, server in enumerate(busy_first):
         shift = rank*0.5
         if server['kind'] == 'llama.cpp':
-            llama_panel(frame, snap, server, width, graph, shift, wall)
+            llama_panel(frame, snap, server, width, graph, shift, wall, big=(('plain' if ui.get('plain') else 'led') if width >= 100 and height >= 24 else False))
         else:
             ollama_panel(frame, server, width, shift)
     if not servers:
@@ -1969,7 +2028,7 @@ def render(snap, width, height, ui=None):
     return frame.lines(width, height, [footer] if height >= 3 else [])
 
 
-def llama_panel(frame, snap, server, width, graph, shift, wall):
+def llama_panel(frame, snap, server, width, graph, shift, wall, big=False):
     group = f"srv{server['port']}"
     process = snap['processes'].get(server['port']) or {}
     title = f"{server.get('model') or 'model ?'}"
@@ -1999,7 +2058,8 @@ def llama_panel(frame, snap, server, width, graph, shift, wall):
             holds = f" · holds {tok(slot['occupancy'])} tok" if slot['occupancy'] else ''
             frame.add(4+shift+index*0.1, f" {GREY}slot {slot['id']} idle{holds}{RESET}")
             continue
-        slot_rows(frame, snap, server, slot, width, graph, shift+index*0.2, wall, multi=len(slots) > 1, series=index == 0)
+        slot_rows(frame, snap, server, slot, width, graph, shift+index*0.2, wall, multi=len(slots) > 1,
+                  series=index == 0, big=big if index == 0 else False)
     notes = [f"{name} {server[name+'_status']}" for name in ('slots', 'metrics')
              if server.get(name+'_status') not in (None, 'ok') and server['state'] != 'loading']
     if server['state'] == 'online' and server.get('sample_age') is not None and server['sample_age'] > 3:
@@ -2011,7 +2071,7 @@ def llama_panel(frame, snap, server, width, graph, shift, wall):
         frame.add(6+shift, process_line(process, width))
 
 
-def slot_rows(frame, snap, server, slot, width, graph, shift, wall, multi, series=True):
+def slot_rows(frame, snap, server, slot, width, graph, shift, wall, multi, series=True, big=False):
     phase = slot['phase'] or 'unknown'
     colour, label = PHASE_STYLE.get(phase, (MAGENTA, phase.upper()))
     badge = f"{colour}{REVERSE}{BOLD} {label:<7} {RESET}"
@@ -2071,8 +2131,22 @@ def slot_rows(frame, snap, server, slot, width, graph, shift, wall, multi, serie
         if width >= 100:
             line += '  ' + '   '.join(extra)
         rows.append(line)
-    frame.add(2+shift, rows[0])
-    frame.add(2.2+shift, rows[1])
+    if big:
+        # Retro headline: the same smoothed rate as the rows beside it, so the board stays calm.
+        if phase == 'decode':
+            value, tint, caption = decode_live, GREEN, ('DECODE', 'live')
+        elif phase == 'prefill':
+            value, tint, caption = prefill_live, YELLOW, ('PREFILL', 'live')
+        else:
+            value, tint, caption = last_decode, GREY, ('DECODE', 'last request')
+        digits = led_number(value, tint, ghost=big == 'led')
+        legend = f" {tint}{BOLD}{caption[0]}{RESET} {GREY}tok/s · {caption[1]}{RESET}"
+        frame.add(2+shift, f" {digits[0]} {rows[0]}")
+        frame.add(2.1+shift, f" {digits[1]} {rows[1]}")
+        frame.add(2.2+shift, f" {digits[2]} {legend}")
+    else:
+        frame.add(2+shift, rows[0])
+        frame.add(2.2+shift, rows[1])
 
     # 4. input, output and context
     frame.add(3+shift, input_line(slot, phase, width))
@@ -2540,7 +2614,7 @@ def once(monitor, options):
         snap = monitor.snapshot()
         monitor.shutdown(0.2)
     width, height = options.width or 120, options.height or 30
-    lines = render(snap, width, height, dict(history=True, events=True))
+    lines = render(snap, width, height, dict(history=True, events=True, plain=not options.color))
     text = '\n'.join(line if options.color else ANSI.sub('', line).rstrip() for line in lines)
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')

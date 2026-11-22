@@ -627,14 +627,22 @@ class Rendering(unittest.TestCase):
         lines = text.split('\n')
         self.assertIn('example-model', lines[1])
         self.assertIn('DECODE', lines[2])
-        self.assertTrue(lines[3].lstrip().startswith('decode'))
-        self.assertIn('input', lines[5])
-        self.assertIn('context', lines[6])
+        self.assertTrue(lines[3][1+top.LED_WIDTH:].lstrip().startswith('decode'))    # LED digits on the left
+        self.assertTrue(lines[4][1+top.LED_WIDTH:].lstrip().startswith('prefill'))
+        self.assertIn('DECODE tok/s · live', lines[5])
+        self.assertIn('input', lines[6])
+        self.assertIn('context', lines[7])
         self.assertIn('recent requests', text)
         self.assertIn('offline:', lines[-1])
         for line in lines:
             runs = [len(run) for run in top.re.findall(r'[▁▂▃▄▅▆▇█ ]{2,}', line) if run.strip()]
             self.assertTrue(all(run <= 40 for run in runs), line)
+
+    def test_small_terminals_keep_the_compact_rate_rows(self):
+        for width, height in ((99, 30), (120, 23)):
+            lines = plain(top.render(demo_frame(width, height, 40.0), width, height)).split('\n')
+            self.assertTrue(lines[3].lstrip().startswith('decode'), (width, height, lines[3]))
+            self.assertTrue(lines[4].lstrip().startswith('prefill'), (width, height, lines[4]))
 
     def test_a_short_terminal_keeps_the_most_important_lines(self):
         lines = plain(top.render(demo_frame(120, 9, 40.0), 120, 9)).split('\n')
@@ -690,6 +698,64 @@ class Rendering(unittest.TestCase):
         self.assertEqual(len(lines), 25)
         self.assertTrue(all(len(line) <= 100 for line in lines))
         self.assertNotIn('\x1b', buffer.getvalue())
+
+
+class LedDigits(unittest.TestCase):
+    """0.3.1 retro headline: fixed-width LED digits that show the same smoothed rate as the rows."""
+
+    @staticmethod
+    def rows(value, ghost=False):
+        return [top.ANSI.sub('', row) for row in top.led_number(value, top.GREEN, ghost=ghost)]
+
+    def test_the_field_has_three_rows_of_fixed_width_for_every_value(self):
+        for value in (None, 0.0, 0.04, 15.2, 99.9, 999.94, 999.96, 1234.0, 12345.0):
+            for ghost in (True, False):
+                rows = top.led_number(value, top.GREEN, ghost=ghost)
+                self.assertEqual(len(rows), 3)
+                self.assertEqual([top.visible(r) for r in rows], [top.LED_WIDTH]*3, (value, ghost))
+
+    def test_plain_digits_are_readable(self):
+        self.assertEqual(self.rows(15.2), ['      █ █▀▀  ▀▀█',
+                                           '      █ ▀▀█  █▀▀',
+                                           '      ▀ ▀▀▀▄ ▀▀▀'])         # the point sits below the baseline
+        self.assertEqual(self.rows(1234.0), ['   █ ▀▀█ ▀▀█ █ █',
+                                             '   █ █▀▀ ▀▀█ ▀▀█',
+                                             '   ▀ ▀▀▀ ▀▀▀   ▀'])
+        self.assertEqual(self.rows(None), [' '*16]*3)
+
+    def test_ghost_segments_only_exist_in_colour_output(self):
+        lit = ''.join(top.led_number(15.2, top.GREEN, ghost=True))
+        self.assertIn(top.LED_GHOST, lit)
+        plain_rows = ''.join(top.led_number(15.2, top.GREEN, ghost=False))
+        self.assertNotIn('38;5;235', plain_rows)
+        self.assertNotIn('48;5;235', plain_rows)
+        unlit = ''.join(top.led_number(None, top.GREEN, ghost=True))
+        self.assertTrue(top.ANSI.sub('', unlit).strip())               # an unlit display still shows its ghost 8s
+        self.assertNotIn(top.GREEN, unlit)                             # ... and no lit segment
+
+    def test_the_terminal_frame_draws_ghosts_and_plain_output_does_not(self):
+        colour = '\n'.join(top.render(demo_frame(120, 30, 40.0), 120, 30))
+        self.assertIn(top.LED_GHOST, colour)
+        plain_frame = '\n'.join(top.render(demo_frame(120, 30, 40.0), 120, 30, dict(plain=True)))
+        self.assertNotIn(top.LED_GHOST, plain_frame)
+        self.assertNotIn(top.LED_GHOST_BG, plain_frame)
+
+    def test_the_digits_show_the_rate_of_the_row_beside_them(self):
+        lines = plain(top.render(demo_frame(120, 30, 40.0), 120, 30, dict(plain=True))).split('\n')
+        value = float(top.re.search(r'decode\s+([\d.]+) tok/s', lines[3]).group(1))
+        shown = [line[1:1+top.LED_WIDTH] for line in lines[3:6]]
+        self.assertEqual(shown, self.rows(value))
+
+    def test_once_prints_plain_readable_digits(self):
+        import contextlib
+        import io
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            top.main(['--demo', '--once', '--width', '120', '--height', '30', '--demo-at', '40'])
+        lines = buffer.getvalue().split('\n')
+        value = float(top.re.search(r'decode\s+([\d.]+) tok/s', lines[3]).group(1))
+        self.assertEqual([line[1:1+top.LED_WIDTH].ljust(top.LED_WIDTH) for line in lines[3:6]],
+                         [row.ljust(top.LED_WIDTH) for row in self.rows(value)])
 
 
 # ---------------------------------------------------------------- Windows APIs
