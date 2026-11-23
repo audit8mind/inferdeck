@@ -23,7 +23,7 @@ InferDeck 0.3.1  12:35:29  up 10:40                                       h hist
        █ █▀▀  ▀▀█  decode    15.2 tok/s                      ██████████  request 15.4   last done 15.2
        █ ▀▀█  █▀▀  prefill      — tok/s  ███████████████████             request 61.6   last done 63.4
        ▀ ▀▀▀▄ ▀▀▀  DECODE tok/s · live
- input   55'750 tok = 53'150 cached (95.3%) + 2'600 new   output 159 / max 3'072 (2'913 left)
+ input   55'750 tok = 53'150 cached (95.3%) + 2'600 new   output 159 / max 3'072 (2'913 left) · ~3:11 to limit
  context █████████████████░░░░░░░░░░░░░ 55'909 / 98'304 56.9%  free 42'395  at max output 58'822
  process llama-server.exe  WS 13.9 GiB  private 11.2 GiB (peak 11.2)   GPU dedicated 5.8 GiB  shared 0.2 GiB
 ── GPU 0 · NVIDIA GPU ──────────────────────────── ── System ──────────────────────────────────────────────────
@@ -51,7 +51,7 @@ or scrolls.
 | Field | Source and meaning |
 | --- | --- |
 | `input` | `n_prompt_tokens_cache` + `n_prompt_tokens_processed` once prefill is done. During prefill llama.cpp does not expose the request length: without the server log the line reads `≥ N so far` (cached + processed + the batch in flight); with the log it shows `task.n_tokens` and a real progress bar. |
-| `output` | `next_token.n_decoded` against `n_predict`. |
+| `output` | `next_token.n_decoded` against `n_predict`. When the line has room, a fresh decode with a finite output limit shows `~time to limit` (remaining tokens / smoothed live decode rate). EOS, stop sequences, cancellation or context exhaustion can end the request earlier. |
 | `context` | `n_prompt_tokens`, which in llama.cpp is the slot's token count (prompt **and** output). It is not added to the output again. |
 | `decode` / `prefill` live | Rate of the token counters over the last ~4–5 s of *counter changes*. Prompt batches (e.g. 256 tokens every 3.3 s) read as ~78 tok/s, not as alternating 0 and 512 tok/s. A stall pulls the rate down instead of freezing it. |
 | LED digits (0.3.1) | The live rate of the current phase in retro seven-segment digits: green decode, yellow prefill, grey = last request while idle. They show the same smoothed number as the row beside them, so they stay as calm as the rows. In a terminal the unlit segments glow faintly as a ghost `888.8`; `--once` without `--color` prints only the lit segments. Shown from 100 × 24 characters on; smaller terminals keep the compact rows. |
@@ -107,7 +107,7 @@ Offline servers are retried every 3 s (Ollama 5 s) without a second connect atte
 python -m unittest -v test_inferdeck
 ```
 
-41 tests: fake llama.cpp/Ollama servers on free localhost ports, a replay of a recorded read-only
+Tests cover fake llama.cpp/Ollama servers on free localhost ports, a replay of a recorded read-only
 capture of llama.cpp b12588 (`tests/fixtures`), layout checks at 100×25, 120×30, 160×40 and small
 sizes, and Windows API checks (skipped elsewhere).
 

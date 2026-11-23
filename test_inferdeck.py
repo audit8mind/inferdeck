@@ -238,6 +238,45 @@ class SlotSemantics(unittest.TestCase):
         view = self.slot(feed(self.source, 0.0, [busy(task=6, cached=0, processed=512, occupancy=512)]))
         self.assertEqual(view['phase'], 'prefill')                 # earlier behaviour: processed == n_prompt -> 'decode'
 
+    def test_decode_eta_needs_a_live_slot_and_recent_token_progress(self):
+        feed(self.source, 0.0, [busy(decoded=5, remain=95)])
+        slot = self.slot(feed(self.source, 0.5, [busy(decoded=10, remain=90)]))
+        self.assertEqual(slot['decode_eta'], 9.0)
+        self.assertIsNone(self.slot(self.source.view(4.0))['decode_eta'])
+
+        slot = self.slot(feed(self.source, 4.0, [busy(decoded=10, remain=90)]))
+        self.assertGreater(slot['decode_rate'], 0)
+        self.assertIsNone(slot['decode_eta'])                       # successful poll, stalled counter
+        slot = self.slot(feed(self.source, 4.5, [busy(decoded=15, remain=85)]))
+        self.assertGreater(slot['decode_eta'], 0)
+        self.source.ingest(4.6, dict(slots=(None, None, 'timeout'), health=(200, None, None)))
+        self.assertIsNone(self.slot(self.source.view(4.6))['decode_eta'])
+
+    def test_decode_eta_needs_a_finite_limit_and_positive_remaining_count(self):
+        feed(self.source, 0.0, [busy(decoded=5, remain=95)])
+        for limit, remaining in ((-1, 90), (0, 90), (None, 90), (100, 0), (100, -1), (100, None), (100, 101)):
+            with self.subTest(limit=limit, remaining=remaining):
+                sample = busy(decoded=10, remain=90)
+                sample['params']['n_predict'] = limit
+                sample['next_token'][0]['n_remain'] = remaining
+                slot = self.slot(feed(self.source, 0.5, [sample]))
+                self.assertEqual(slot['decode_rate'], 10.0)
+                self.assertIsNone(slot['decode_eta'])
+
+    def test_decode_eta_does_not_survive_phase_changes_or_resets(self):
+        feed(self.source, 0.0, [busy(decoded=5, remain=95)])
+        self.assertIsNotNone(self.slot(feed(self.source, 0.5, [busy(decoded=10, remain=90)]))['decode_eta'])
+        self.assertIsNone(self.slot(feed(self.source, 1.0, [busy(decoded=5, remain=95)]))['decode_eta'])
+        self.assertIsNotNone(self.slot(feed(self.source, 1.5, [busy(decoded=10, remain=90)]))['decode_eta'])
+        self.assertIsNone(self.slot(feed(self.source, 2.0, [busy()]))['decode_eta'])
+        self.assertIsNone(self.slot(feed(self.source, 2.5, [busy(decoded=15, remain=85)]))['decode_eta'])
+        self.assertIsNotNone(self.slot(feed(self.source, 3.0, [busy(decoded=20, remain=80)]))['decode_eta'])
+        self.assertIsNone(self.slot(feed(self.source, 3.5, [released(1, occupancy=20)]))['decode_eta'])
+        self.assertIsNone(self.slot(feed(self.source, 4.0, [busy(task=2, decoded=5, remain=95)]))['decode_eta'])
+        self.assertIsNotNone(self.slot(feed(self.source, 4.5, [busy(task=2, decoded=10, remain=90)]))['decode_eta'])
+        self.source.on_process_change(5.0, 123, 456)
+        self.assertIsNone(self.slot(feed(self.source, 5.5, [busy(task=2, decoded=20, remain=80)]))['decode_eta'])
+
     def test_the_input_length_is_unknown_during_prefill_without_a_log(self):
         view = self.slot(feed(self.source, 0.0, [busy(task=7, cached=1000, processed=256, occupancy=1512)]))
         self.assertIsNone(view['input'])
@@ -637,6 +676,18 @@ class Rendering(unittest.TestCase):
         for line in lines:
             runs = [len(run) for run in top.re.findall(r'[▁▂▃▄▅▆▇█ ]{2,}', line) if run.strip()]
             self.assertTrue(all(run <= 40 for run in runs), line)
+
+    def test_the_decode_line_shows_time_to_the_output_limit_if_it_fits(self):
+        for width, height in ((40, 10), (80, 24), (100, 25), (120, 30), (160, 40)):
+            with self.subTest(width=width, height=height):
+                text = plain(top.render(demo_frame(width, height, 40.0), width, height))
+                if width >= 120:
+                    self.assertIn("(2'913 left) · ~3:11 to limit", text)
+                elif width == 100:
+                    self.assertIn("(2'913 left)", text)
+                    self.assertNotIn('to limit', text)
+                else:
+                    self.assertNotIn('to limit', text)
 
     def test_small_terminals_keep_the_compact_rate_rows(self):
         for width, height in ((99, 30), (120, 23)):

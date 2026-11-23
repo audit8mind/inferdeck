@@ -405,6 +405,8 @@ class SlotTracker:
             self.busy_values = values
             if phase == 'prefill':
                 self.prefill.add(now, values['processed'])
+                if self.decode.last is not None:
+                    self.decode.reset()                # a zero counter can restart below the polling interval
             if values['decoded']:
                 if self.first_decode is None:
                     self.first_decode = (now, values['decoded'])
@@ -861,16 +863,27 @@ class LlamaCppSource:
         running = not tracker.done and phase in ('prefill', 'decode', 'busy')
         source = busy if running else values
         cached, processed, decoded = source.get('cached'), source.get('processed'), source.get('decoded')
+        remaining, limit = values.get('remain'), values.get('n_predict')
+        decode_rate = tracker.decode.rate(now) if phase == 'decode' else None
+        decode_eta = None
+        if (running and values.get('task') is not None and values['task'] == tracker.task
+                and decode_rate is not None and 0 < decode_rate < math.inf
+                and limit is not None and decoded is not None and 0 < decoded < limit
+                and remaining is not None and 0 < remaining <= limit):
+            freshness = max(3.0, 2*self.interval)       # allow slow polling without hiding the ETA between samples
+            if (self.slots_status == 'ok' and self.slots_at is not None and now-self.slots_at <= freshness
+                    and tracker.decode.waiting(now) <= freshness):
+                decode_eta = remaining/decode_rate
         view = dict(id=tracker.id, phase=phase, task=tracker.task, running=running,
                     phase_elapsed=None if tracker.phase_since is None else now-tracker.phase_since,
                     task_elapsed=None if tracker.since is None or not running else now-tracker.since,
                     start_seen=tracker.start_seen, n_ctx=values.get('n_ctx'), occupancy=values.get('occupancy'),
-                    cached=cached, processed=processed, decoded=decoded, remain=values.get('remain') if running else None,
-                    n_predict=values.get('n_predict'), input=None, input_basis=None, input_partial=None,
+                    cached=cached, processed=processed, decoded=decoded, remain=remaining if running else None,
+                    n_predict=limit, input=None, input_basis=None, input_partial=None,
                     new_total=None, ttft=None, ttft_exact=False, last=None, task_elapsed_exact=False,
                     decode_elapsed=None, decode_elapsed_lower=False,
                     prefill_rate=tracker.prefill.rate(now) if phase == 'prefill' else None,
-                    decode_rate=tracker.decode.rate(now) if phase == 'decode' else None,
+                    decode_rate=decode_rate, decode_eta=decode_eta,
                     prefill_avg=None, decode_avg=None, prefill_wait=tracker.prefill.waiting(now) if phase == 'prefill' else None)
         if not running:
             view['last'] = next((dict(row) for row in self.history if row['task'] == tracker.task), None)
@@ -2200,15 +2213,20 @@ def input_line(slot, phase, width):
     if phase in ('decode', 'busy'):
         n_predict, remain = slot['n_predict'], slot['remain']
         out = f"output {BOLD}{tok(decoded)}{RESET}" if decoded is not None else 'output —'
+        room = width-visible(parts[0])-3
         if n_predict is not None and n_predict > 0:
             out += f" / max {tok(n_predict)}"
         elif n_predict is not None and n_predict < 0:
             out += ' / no limit'
         if slot['running'] and remain is not None and remain >= 0:
             longer = out+f" ({tok(remain)} left)"
-            if visible(parts[0])+3+visible(longer) <= width:
+            if visible(longer) <= room:
                 out = longer
-        if visible(parts[0])+3+visible(out) <= width:
+                if slot['decode_eta'] is not None:
+                    longer += f" · {duration(slot['decode_eta'], approx=True)} to limit"
+                    if visible(longer) <= room:
+                        out = longer
+        if visible(out) <= room:
             parts.append(out)
     return '   '.join(parts)
 
