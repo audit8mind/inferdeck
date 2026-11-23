@@ -634,6 +634,21 @@ class MonitorLogic(unittest.TestCase):
             os.utime(os.path.join(directory, 'settings.json'), (time.time()+5, time.time()+5))
             self.assertIsNone(top.PiConfig(directory).read()['threshold'])
 
+    def test_pi_compaction_reserve_uses_the_default_and_model_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, 'models.json'), 'w') as handle:
+                json.dump(dict(providers=dict(p=dict(models=[dict(id='m', contextWindow=98304)]))), handle)
+            for compaction, expected in (
+                ({'enabled': True}, 81920),
+                ({'reserveTokens': 8192}, 90112),
+                ({'reserveTokens': 8192, 'modelOverrides': {'p/m': {'reserveTokens': 0}}}, 98304),
+                ({'reserveTokens': -1}, None),
+            ):
+                with self.subTest(compaction=compaction):
+                    with open(os.path.join(directory, 'settings.json'), 'w') as handle:
+                        json.dump(dict(defaultProvider='p', defaultModel='m', compaction=compaction), handle)
+                    self.assertEqual(top.PiConfig(directory).read()['threshold'], expected)
+
 
 # ---------------------------------------------------------------- rendering
 
@@ -651,6 +666,20 @@ def demo_frame(width, height, at=21.0):
 
 
 class Rendering(unittest.TestCase):
+    def test_pi_compaction_label_fits_and_distinguishes_disabled_and_unknown(self):
+        snap = demo_frame(120, 30, 40.0)
+        for enabled, threshold, expected in (
+            (True, 81920, "Pi window 98'304, compacts > 81'920"),
+            (True, 0, "Pi window 98'304, compacts > 0"),
+            (True, None, "Pi window 98'304, threshold unknown"),
+            (False, None, "Pi window 98'304, compaction off"),
+        ):
+            with self.subTest(enabled=enabled, threshold=threshold):
+                snap['pi'] = dict(window=98304, compaction=enabled, threshold=threshold)
+                context = next(line for line in plain(top.render(snap, 120, 30)).splitlines()
+                               if line.startswith(' context '))
+                self.assertIn(expected, context)
+
     def test_every_line_has_exactly_the_terminal_width_and_the_frame_the_height(self):
         for at in (8.0, 21.0, 40.0, 75.0):
             for width, height in ((100, 25), (120, 30), (160, 40), (80, 24), (60, 15), (40, 10), (20, 5), (1, 1)):

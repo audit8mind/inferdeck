@@ -78,6 +78,10 @@ or scrolls.
 
 Offline servers are retried every 3 s (Ollama 5 s) without a second connect attempt.
 
+With `--pi-agent-dir`, the context line shows the configured default model's Pi window and
+compaction threshold from 120 columns on. The reserve uses the model override, then the global
+setting, then Pi's default of 16,384 tokens. InferDeck reads these files without changing them.
+
 ## Options
 
 ```

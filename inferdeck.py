@@ -993,6 +993,8 @@ class PiConfig:
     its own token estimate, which need not match the server's n_ctx or token count.
     """
 
+    DEFAULT_RESERVE_TOKENS = 16_384  # Pi 1.6 settings-defaults.js
+
     def __init__(self, directory):
         self.directory = directory
         self.stamp = None
@@ -1014,12 +1016,19 @@ class PiConfig:
             self.value = dict(error=str(error))
             return self.value
         compaction = settings.get('compaction') if isinstance(settings.get('compaction'), dict) else {}
-        provider = ((models.get('providers') or {}).get(settings.get('defaultProvider')) or {})
-        model = next((m for m in provider.get('models') or [] if m.get('id') == settings.get('defaultModel')), {})
+        provider_id, model_id = settings.get('defaultProvider'), settings.get('defaultModel')
+        provider = (models.get('providers') or {}).get(provider_id) or {}
+        model = next((m for m in provider.get('models') or [] if m.get('id') == model_id), {})
         window = as_int(model.get('contextWindow'))
-        reserve = as_int(compaction.get('reserveTokens'))
+        ordinary = compaction.get('reserveTokens', self.DEFAULT_RESERVE_TOKENS)
+        overrides = compaction.get('modelOverrides')
+        override = overrides.get(f'{provider_id}/{model_id}', {}) if isinstance(overrides, dict) else {}
+        selected = override.get('reserveTokens', ordinary) if isinstance(override, dict) else None
+        valid_reserves = all(type(value) in (int, float) and 0 <= value < 2**53 and value == int(value)
+                             for value in (ordinary, selected))
+        reserve = int(selected) if valid_reserves else None
         enabled = compaction.get('enabled', True) is not False
-        self.value = dict(model=settings.get('defaultModel'), window=window, max_tokens=as_int(model.get('maxTokens')),
+        self.value = dict(model=model_id, window=window, max_tokens=as_int(model.get('maxTokens')),
                           compaction=enabled, reserve=reserve,
                           threshold=window-reserve if enabled and window and reserve is not None else None)
         return self.value
@@ -2235,30 +2244,38 @@ def context_line(snap, server, slot, width):
     n_ctx = slot['n_ctx'] or server.get('n_ctx')
     used = slot['occupancy']
     pi = snap.get('pi') or {}
-    marks = []
-    if pi.get('threshold') and n_ctx:
-        marks.append(pi['threshold']/n_ctx)
+    threshold = pi.get('threshold')
+    marks = [threshold/n_ctx] if threshold is not None and n_ctx else []
     fraction = None if used is None or not n_ctx else used/n_ctx
     colour = level(None if fraction is None else 100*fraction, 75, 90)
     bar_width = 30 if width >= 110 else 16
     text = f" context {bar(fraction, bar_width, colour, marks)} {tok(used)} / {tok(n_ctx)}"
     if fraction is not None:
         text += f" {colour}{100*fraction:.1f}%{RESET}"
+    detail = ''
     if used is not None and n_ctx:
         text += f"  free {tok(n_ctx-used)}"
         remain = slot['remain']
         if slot['running'] and remain is not None and remain >= 0 and width >= 100:
             worst = used+remain
-            text += f"  {GREY}at max output{RESET} {level(100*worst/n_ctx, 75, 100)}{tok(worst)}{RESET}"
+            detail = f"  {GREY}at max output{RESET} {level(100*worst/n_ctx, 75, 100)}{tok(worst)}{RESET}"
         elif not slot['running'] and width >= 100:
-            text += f"  {GREY}(cached prefix kept for reuse){RESET}"
+            detail = f"  {GREY}(cached prefix kept for reuse){RESET}"
+    pi_text = ''
     if pi and width >= 120:
         if pi.get('error'):
-            text += f"  {GREY}Pi config: {pi['error'][:30]}{RESET}"
+            pi_text = f"  {GREY}Pi config: {pi['error'][:30]}{RESET}"
         else:
-            text += f"  {GREY}Pi window {tok(pi.get('window'))}, " + (
-                f"compacts > {tok(pi['threshold'])}" if pi.get('threshold') else 'compaction off') + RESET
-    return text
+            if pi.get('compaction') is False:
+                status = 'compaction off'
+            elif threshold is None:
+                status = 'threshold unknown'
+            else:
+                status = f"compacts > {tok(threshold)}"
+            pi_text = f"  {GREY}Pi window {tok(pi.get('window'))}, {status}{RESET}"
+    if not pi_text or visible(text + detail + pi_text) <= width:
+        text += detail
+    return text + pi_text
 
 
 def process_line(process, width):
