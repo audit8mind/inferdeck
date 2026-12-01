@@ -75,7 +75,9 @@ average and the last completed request are shown side by side, never mixed.
 new, output) because the idle slot reports zeros; the idle occupancy gives the tokens kept. Rows are
 upgraded by the best available source: server log (exact) > `/metrics` delta (exact when the delta
 matches exactly one request by token count) > polling (durations marked `~`). A request that began and
-ended between two polls is listed as `unseen`; one whose end was not observed as `unseen end`; one
+ended between two polls is listed as `unseen`; one whose end fell between two polls because the next
+request followed at once is `done` like any other, with its figures from the last busy sample and
+marked `~` (up to 0.3.1 it read `unseen end`, which filled the list on agent loops); one
 interrupted by a server loss or restart as `lost`. Nothing is invented: a missing field stays `—`.
 
 **Input during prefill.** Without the log the screen says `≥ N tok so far = cached + new + in batch,
@@ -205,3 +207,150 @@ Cost, measured with the demo snapshot at 120 × 30 (2 000 frames, after warm-up)
 | 0.3.1 | 0.350 ms | 0.14 % of one core | 5 686 bytes |
 
 The screen still writes only changed lines, so the digits cost output only when the rate changes.
+
+## 10. 0.4.0: engines, temperatures, PCIe
+
+0.4.0 follows a review of 0.3.1 against a newer llama.cpp build and a second engine on the same port.
+Everything below was first shown on recorded data and then changed; the read-only captures are now
+test fixtures.
+
+### What was wrong
+
+| Finding | Evidence | Change |
+| --- | --- | --- |
+| The log reader recognised no request on llama.cpp b12651 and still reported `log on`. | The b12651 log has 33 `stop processing` lines and no `new prompt … task.n_tokens`, `cached n_tokens` or `init sampler`; the reader created its record only on `new prompt`. | Records start at `processing task`. The input length is bounded from the logged progress fractions (below). A log with slot lines but no recognised request shows `log no request lines`. |
+| NInfer was labelled llama.cpp and never showed a running request. | Replay of a capture through 0.3.1: 525 samples with `is_processing`, 0 shown as running. NInfer's `/slots` has no `id_task`, `n_prompt_tokens_processed` or `next_token`; the tracker started a request only on a new task id. | `SlotAdapter` (below); the engine is named from what it says about itself. |
+| "last done" on NInfer was a two-second slice. | NInfer advances `llamacpp:*_total` while a request runs; 0.3.1 took every `/metrics` delta as one request. | Counter deltas are per-request figures only for llama.cpp. |
+| The shared-GPU-memory warning fired permanently on NInfer. | NInfer logs `pinned expert sources 9821 MiB`; WDDM reports 10.0 GiB shared from load on. A real llama.cpp spill in an earlier experiment was 1.8 GiB. The absolute level does not tell the two apart. | No colour, no footer warning: a plain number. |
+| Temperature events flooded the list. | 13 of 14 visible events within 2.5 minutes. The GPU reading follows GPU power within a second (correlation 0.96 over 523 s, up to 13 °C per second), so a 3 °C hysteresis is smaller than one load change. | Episodes: 5 s at or above the level to start, 15 s below to end, one event row per sensor. |
+| 80 / 85 °C did not fit the device. | NVML reports 87 °C as the regulation target, 89 °C as maximum, 102 °C slowdown. | Default levels come from the device. |
+| Prefill rates of a few tokens stood beside real ones. | 17–19 new tokens at 28–35 tok/s next to 16 896–33 280 tokens at 279–340 tok/s. | Bracketed in the history; `last done` uses the last prefill of at least 512 tokens. |
+
+### Engines without task ids
+
+`SlotAdapter` gives the tracker what llama.cpp provides natively. A request starts when
+`is_processing` turns true, or when the slot's prompt size or cached prefix changes while it stays
+true. For NInfer the request length and cached prefix come from `/slots` (constant during a request),
+phase and progress from `GET /stats` (`scheduler`, `counters`). The counters are server-wide, so they
+are attributed to a request only while one request runs; with several the slot shows as busy without
+numbers.
+
+Checked against NInfer's own request lines on a capture of six requests (`tests/fixtures`): input
+and cached prefix of every request match; the live decode rate is within 8 % of NInfer's figure for
+two requests of 1 000 output tokens; a cold prefill of 33 120 tokens shows monotonic progress and
+a live rate within 20 % of NInfer's 1 000 tok/s.
+
+Limits that remain:
+
+* Per-request figures on NInfer are polled, not exact. Requests that follow each other within a poll
+  interval share counter increments: in a wider check of 39 requests the output count matched in 13.
+  NInfer writes exact per-request records to `--request-log-jsonl`; reading that file is the next step.
+* NInfer's decode counter leaves out control tokens (101 of 128 in requests without thinking).
+* Request numbers on such engines are InferDeck's own count since it started.
+* Strata and PolyStrata: see "Strata and PolyStrata" below.
+
+### Input length from progress fractions
+
+b12651 logs `prompt processing, n_tokens = N, progress = F`, where F is (cached + N) / total with two
+decimals. Each line therefore bounds the total to [(cached+N)/(F+0.005), (cached+N)/(F−0.005)], and
+the intersection tightens with every line. On the recorded request of 65 888 tokens the bounds were
+65 865–66 918 after one line and 65 884–65 930 after 48. The length is shown as `≈ N` once the bounds
+are within 3 %; before that the logged fraction is shown as a bar with `≥ so far`. For finished
+requests `/metrics` gives exact cached and new counts on b12651 (`prompt_tokens_cached_total`).
+
+### Two temperatures
+
+The headline carries the GPU and CPU temperature as LED fields at its right edge, in the same three
+rows as the token rate: the reading of this second large, session peak and watts small beside it.
+A field is 9 + 1 + 5 columns; two fit at 118 columns without a new row because the running request's
+averages move to the legend row.
+
+CPU temperature without a driver is an ACPI thermal zone, and Windows does not say what a zone
+measures. On the development laptop (Ryzen AI 7 350, one zone `\_TZ.TZ01`) it was checked with a
+CPU-only load step while the GPU idled at 10 W:
+
+| Second | Phase | Zone | CPU power | GPU temperature |
+| --- | --- | --- | --- | --- |
+| 19 | idle | 43 °C | 2 W | 43 °C |
+| 24 | 8 busy processes | 90 °C | 70 W | 45 °C |
+| 32 | 8 busy processes | 100 °C | 68 W | 50 °C |
+| 39 | 8 busy processes | 100 °C | 64 W | 52 °C |
+| 48 | idle | 53 °C | 3 W | 49 °C |
+
+It rises and falls within seconds with CPU power and holds at exactly 100 °C, the processor's limit,
+while the power drops. That is a die temperature. Under mixed load it also carries GPU heat (a
+regression over 523 s of inference gives CPU and GPU power about equal weight), as a CPU on a shared
+heat pipe does. On other machines the zone may be something else; with more than one zone none is
+shown until `--cpu-temp-zone` names it.
+
+### PCIe throughput
+
+With expert weights in host memory the traffic across the link is part of the picture. NVML measures a
+20 ms window per call: a 20 s series during NInfer decode gave a mean of 6.3 GB/s to the GPU with
+single values from 1.3 to 21.9, one of them above the link's capacity (Gen4 ×8, about 15.8 GB/s).
+Shown is therefore only the mean of the last five one-second samples, labelled from the GPU's side.
+The numbers are signatures, not diagnoses.
+
+### Cost
+
+75 s side by side against a running NInfer server (`bench/measure.py`, 16 logical CPUs):
+
+| | % of one core | % of all | private MiB | output B/s |
+| --- | ---: | ---: | ---: | ---: |
+| 0.3.1 | 0.62 | 0.039 | 42.4 | 1 570 |
+| 0.4.0 | 0.93 | 0.058 | 44.2 | 5 093 |
+| 0.4.0 `--no-pcie` | 0.85 | 0.053 | 43.7 | 4 938 |
+
+0.3.1 writes less here because it shows a static `BUSY` on NInfer; 0.4.0 updates rates, progress and
+temperatures. The two PCIe calls block the machine thread for about 60 ms per second without using
+CPU time.
+
+### Servers are found by their process
+
+The launch scripts on the development machine put the same server on port 8194 or 8195 depending on the
+script, and a monitor started with the other port showed `no inference server reachable` beside a GPU at
+97 %. The port list is therefore no longer the only way in: every 5 s the listening sockets are matched to
+process images, and a `llama-server` or `ninfer-serve` listening on a port without a source gets one
+(event `found ninfer-serve.exe listening on :8195`). A discovered source is dropped once it is offline and
+its process is gone; configured URLs always stay. Image names are read once per listening process.
+Checked live by starting with a dead port only: the NInfer server on 8195 appeared within the first poll.
+A Python process that owns a port and runs `strata.exe` or `strata-poly.exe` as its child is found the
+same way (event `found strata-poly.exe (python.exe) listening on :8196`); the process list is read only
+when a Python process listens.
+
+### Strata and PolyStrata
+
+Checked against PolyStrata v0.2.20-poly.5 (engine 0.1.66, source `serve/server.py` `metrics()`) and a
+running server. Its `/props` has no `build_info`; `/health` says `"service": "strata"`. `/slots` has
+four fields. GET `/metrics` is JSON and is read on every poll instead of the Prometheus text: `live`
+holds the running request (state `reading` or `generating`, `prompt_tokens`, `reused`, the engine's
+progress `prompt_read`/`prompt_total` counted from position 0 and so including the reused prefix,
+`generated`, `elapsed_s`); `requests` holds the finished ones, newest first, with `prompt_read` (new
+tokens), `reused`, `output_tokens`, `prompt_ms`, `decode_ms`, `decode_tok_s`, `hit_rate` and drafts.
+A request starts when `live` turns busy or `elapsed_s` goes back; when it ends, the row the slot
+tracker made is completed with the engine's figures (source `metrics`), and requests InferDeck did not
+see get rows of their own (the last ten at start). `hit_rate` is the share of the request's expert uses
+served from VRAM; with `--tail-skip` it reads high (skipped experts count as found). With parallel
+slots `live` describes only the newest request.
+
+The HTTP server is a Python process; the engine is its child and holds the memory, so the process line
+and per-process GPU memory follow the child (`strata-poly.exe` names the panel PolyStrata). A new engine
+under the same Python process (Strata restarts or unloads it) is not a server restart.
+
+### Not in 0.4.0
+
+Recording to a file (hardware per request, energy, paging, expert cache), exact NInfer history from
+its JSONL log. Shared GPU memory, paging and expert-cache
+figures belong to that recording, not to the instrument.
+
+### Validation
+
+`python -X utf8 -m unittest test_inferdeck`: **93 tests, OK**. New: replays of the b12651 and NInfer
+captures, the HTTP path to an NInfer-shaped fake server, engines with a bare `/slots`, the b12651 log
+and the bounds on the input length, temperature episodes, device limits, CPU sensor selection, the
+PCIe average, the temperature fields and every frame line at exact width from 100 to 160 columns with
+and without them, and PolyStrata (a captured `/metrics`, a running request, back-to-back requests,
+discovery behind the Python process, an engine restart). Checked live against NInfer during a
+263 000-token prefill (engine named, progress and rate shown), with no server running, and against an
+idle PolyStrata server found without its URL. Not verified: the interactive mode in a visible terminal
+window, a PolyStrata request while InferDeck watched, and Strata 0.1.58 (Gyro).

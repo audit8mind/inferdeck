@@ -1,0 +1,9 @@
+InferDeck 0.3.1  18:33:52  up 8.2 s                                         h history  e events  p pause  ? help  q quit
+── servers ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ no inference server reachable · polling every few seconds
+── GPU 0 · RTX 5060 Laptop GPU ──────────────────────────── ── System ──────────────────────────────────────────────────
+ util                  ▁▁▁█▁▁▁▁   3%  SM 600 MHz             CPU                    ·▄▂▃▃▂▁▁  11%
+ temp  55°C  peak 59°C 18:33:47  warn 80/85 · slowdown 102   RAM    ███████████░ 28.1/31.3 GiB  avail 3.2  min 3.0
+ power 13/110 W  peak 48 W                                   commit ███████░░░░░ 48.4/79.3 GiB  free 30.9  pk 48.5
+ VRAM  ████████████ 7.8/8.0 GiB  shared 10.2 GiB             InferDeck 0.00% CPU (all cores) · 44 MB private
+

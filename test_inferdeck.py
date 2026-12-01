@@ -30,6 +30,8 @@ class FakeServer:
                             prompt_tokens_total=0, prompt_seconds_total=0.0, requests_processing=0)
         self.serve_metrics = True
         self.slots_delay = 0.0
+        self.ninfer = None               # dict(version, stats): answer like NInfer (header on every reply, GET /stats)
+        self.strata = None               # a /metrics JSON document: answer like PolyStrata (no build_info, service strata)
         self.hits = []
         self.connections = []
         owner = self
@@ -47,10 +49,17 @@ class FakeServer:
             def do_GET(self):
                 owner.hits.append(self.path)
                 if self.path == '/health':
+                    if owner.strata is not None:
+                        return self.reply(200, '{"status":"ok","service":"strata","loaded":true}')
                     return self.reply(200, '{"status":"ok"}')
                 if self.path == '/props':
-                    return self.reply(200, json.dumps(dict(model_alias='fake-model', model_ftype='Q4_K_M - 4.5 bpw',
-                        total_slots=1, default_generation_settings=dict(n_ctx=4096))))
+                    props = dict(model_alias='fake-model', model_ftype='Q4_K_M - 4.5 bpw',
+                                 total_slots=1, default_generation_settings=dict(n_ctx=4096))
+                    if owner.strata is None:
+                        props['build_info'] = 'b12651-c7059d6'           # llama-server always names its build
+                    return self.reply(200, json.dumps(props))
+                if self.path == '/metrics' and owner.strata is not None:
+                    return self.reply(200, json.dumps(owner.strata))
                 if self.path == '/slots':
                     if owner.slots_delay:
                         time.sleep(owner.slots_delay)
@@ -60,6 +69,8 @@ class FakeServer:
                         return self.reply(501, 'metrics disabled')
                     text = ''.join(f'# TYPE llamacpp:{k} counter\nllamacpp:{k} {v}\n' for k, v in owner.metrics.items())
                     return self.reply(200, text, 'text/plain')
+                if self.path == '/stats' and owner.ninfer:
+                    return self.reply(200, json.dumps(owner.ninfer['stats']))
                 if self.path == '/api/ps':
                     return self.reply(200, json.dumps(dict(models=[dict(name='qwen3:8b', size=6*2**30, size_vram=5*2**30,
                         expires_at='2099-01-01T00:00:00Z', details=dict(parameter_size='8.2B', quantization_level='Q4_K_M'))])))
@@ -70,6 +81,8 @@ class FakeServer:
                 self.send_response(code)
                 self.send_header('Content-Type', kind)
                 self.send_header('Content-Length', str(len(data)))
+                if owner.ninfer:
+                    self.send_header('X-NInfer-Version', owner.ninfer['version'])
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -338,7 +351,7 @@ class SlotSemantics(unittest.TestCase):
         source = top.LlamaCppSource('http://127.0.0.1:3', events=lambda now, level, text: events.append(text))
         feed(source, 0.0, [busy(task=20, cached=10, processed=5, decoded=3)])
         view = feed(source, 0.5, [busy(task=21, cached=10, processed=0)])
-        self.assertEqual(view['history'][0]['status'], 'unseen end')
+        self.assertEqual((view['history'][0]['status'], view['history'][0]['end_seen']), ('done', False))
         view = feed(source, 1.0, [busy(task=2, cached=0, processed=0)])          # task ids went back
         self.assertTrue(any('restarted' in text for text in events))
         self.assertEqual(view['history'][0]['status'], 'lost')
@@ -587,21 +600,140 @@ class MonitorLogic(unittest.TestCase):
     def setUp(self):
         self.monitor = top.Monitor(top.parse_options(['--no-gpu', '--no-ollama', '--llamacpp-url', 'http://127.0.0.1:1']))
 
-    def gpu(self, temperature, throttle=()):
+    def gpu(self, temperature, throttle=(), target=None, highest=None):
         return [dict(index=0, name='NVIDIA GeForce NVIDIA GPU', vram_total=8*top.GIB, vram_used=6*top.GIB, util=50,
-                     temperature=temperature, power=40.0, power_limit=85.0, clock_sm=2000, slowdown=87, throttle=list(throttle))]
+                     temperature=temperature, power=40.0, power_limit=85.0, clock_sm=2000, slowdown=102,
+                     temp_target=target, temp_max=highest, throttle=list(throttle))]
 
-    def test_temperature_warnings_have_hysteresis_and_peaks_are_kept(self):
-        for t, temp in enumerate([70, 81, 82, 86, 84, 82, 78, 76, 81]):
-            self.monitor.apply_gpus(float(t), self.gpu(temp))
-        texts = [text for _, _, text in reversed(self.monitor.events)]
-        self.assertEqual(texts, ['GPU 0 81°C ≥ warning 80°C', 'GPU 0 86°C ≥ alarm 85°C', 'GPU 0 back to 76°C',
-                                 'GPU 0 81°C ≥ warning 80°C'])
+    def run_temperatures(self, start, series):
+        for offset, temp in enumerate(series):
+            self.monitor.apply_gpus(float(start+offset), self.gpu(temp))
+        return start+len(series)
+
+    def test_a_short_temperature_spike_is_not_an_episode_but_peaks_are_kept(self):
+        self.run_temperatures(0, [70, 82, 86, 84, 70, 70, 81, 83, 70])      # load changes of a few seconds
+        self.assertEqual(list(self.monitor.events), [])
         snap = self.monitor.snapshot(9.0)
-        self.assertEqual(snap['gpus'][0]['temp_peak'], (86, 3.0))
-        self.assertEqual(snap['gpus'][0]['above_warn'], 6.0)
-        footer = plain(top.render(snap, 120, 30)).split('\n')[-1]
-        self.assertIn('! GPU 0 81°C (peak 86°C', footer)
+        self.assertEqual(snap['gpus'][0]['temp_peak'], (86, 2.0))
+        self.assertEqual(snap['gpus'][0]['above_warn'], 5.0)
+        self.assertEqual(snap['gpus'][0]['temp_state'], 0)
+
+    def test_temperature_episodes_share_one_event_row(self):
+        now = self.run_temperatures(0, [81]*7)                               # sustained: an episode
+        self.assertEqual([(level, text) for _, level, text in self.monitor.events], [('warn', 'GPU 0 at or above 80°C')])
+        now = self.run_temperatures(now, [86, 84])                           # reaches the alarm level: same row
+        self.assertEqual([(level, text) for _, level, text in self.monitor.events], [('alarm', 'GPU 0 at or above 85°C')])
+        footer = plain(top.render(self.monitor.snapshot(float(now)), 120, 30)).split('\n')[-1]
+        self.assertIn('! GPU 0 84°C (peak 86°C', footer)
+        now = self.run_temperatures(now, [79, 82, 79])                       # a dip does not end it
+        self.assertEqual(self.monitor.snapshot(float(now))['gpus'][0]['temp_state'], 2)
+        now = self.run_temperatures(now, [70]*17)
+        self.assertEqual(len(self.monitor.events), 1)
+        self.assertEqual(self.monitor.events[0][1], 'info')
+        self.assertRegex(self.monitor.events[0][2], r'^GPU 0 was ≥ 80°C 1\d s in total, peak 86°C$')
+        now = self.run_temperatures(now, [82]*8+[70]*17)                     # a second episode updates the same row
+        self.assertEqual(len(self.monitor.events), 1)
+        self.assertRegex(self.monitor.events[0][2], r'^GPU 0 was ≥ 80°C 2 times, \d+ s in total, peak 86°C$')
+
+    def test_temperature_limits_come_from_the_gpu_unless_set_by_option(self):
+        device = self.gpu(60, target=87, highest=89)[0]
+        self.assertEqual(self.monitor.limits(device), (87, 89, True))
+        self.assertEqual(self.monitor.limits(self.gpu(60)[0]), (80, 85, False))          # the GPU reports none
+        chosen = top.Monitor(top.parse_options(['--no-gpu', '--no-ollama', '--temp-warn', '75']))
+        self.assertEqual(chosen.limits(device), (75, 89, False))
+        self.monitor.apply_gpus(0.0, [device])
+        text = plain(top.render(self.monitor.snapshot(1.0), 120, 30))
+        self.assertIn('GPU limits 87/89', text)
+
+    def test_cpu_temperature_and_power_are_taken_only_when_unambiguous(self):
+        one = top.cpu_sensors({'\\_TZ.TZ01': 3552.0}, {'CPU Power': 34000.0, 'Apu Power': 47000.0, 'GPU Power': 2500.0})
+        self.assertAlmostEqual(one['cpu_temp'], 82.05, places=2)
+        self.assertEqual((one['cpu_power'], one['zone']), (34.0, '\\_TZ.TZ01'))
+        two = {'\\_TZ.TZ00': 3100.0, '\\_TZ.TZ01': 3552.0}
+        self.assertIsNone(top.cpu_sensors(two, {})['cpu_temp'])                           # which zone is the CPU is not known
+        self.assertAlmostEqual(top.cpu_sensors(two, {}, 'tz01')['cpu_temp'], 82.05, places=2)
+        self.assertEqual(top.cpu_sensors({}, {'RAPL_Package0_PKG': 21000.0, 'RAPL_Package0_PP0': 15000.0})['cpu_power'], 21.0)
+        self.assertEqual(top.cpu_sensors({}, {}), dict(cpu_temp=None, cpu_power=None, zone=None, zones=[]))
+
+    def test_cpu_sensors_reach_the_snapshot_with_peaks_and_an_episode(self):
+        for second in range(8):
+            self.monitor.apply_sensors(float(second), dict(cpu_temp=91.4+second, cpu_power=30.0+second, zone='z', zones=['z']))
+        cpu = self.monitor.snapshot(8.0)['cpu']
+        self.assertEqual((round(cpu['temp'], 1), cpu['temp_peak'], cpu['power_peak']), (98.4, (98, 7.0), 37.0))
+        self.assertEqual(cpu['temp_state'], 2)
+        self.assertEqual(self.monitor.events[0][2], 'CPU at or above 97°C')
+        footer = plain(top.render(self.monitor.snapshot(8.0), 120, 30)).split('\n')[-1]
+        self.assertIn('! CPU 98°C', footer)
+
+    def test_pcie_throughput_is_a_moving_average(self):
+        for second, gigabytes in enumerate([20.0, 2.0, 4.0, 6.0, 8.0, 10.0]):          # single 20 ms windows scatter
+            self.monitor.apply_pcie(float(second), {0: (gigabytes*1e9, gigabytes*1e8)})
+        self.monitor.apply_gpus(6.0, self.gpu(60))
+        gpu = self.monitor.snapshot(6.0)['gpus'][0]
+        self.assertEqual(gpu['pcie'], (6.0e9, 6.0e8))                                    # the last five samples
+        self.assertIn('PCIe  RX 6.0 / TX 0.6 GB/s  at the GPU · 5 s mean', plain(top.render(self.monitor.snapshot(6.0), 120, 30)))
+
+    def test_shared_gpu_memory_is_a_number_without_a_warning(self):
+        self.monitor.apply_gpus(0.0, self.gpu(60))
+        self.monitor.apply_ports(0.0, {1: 100}, lambda pid: dict(pid=pid, name='ninfer-serve.exe'))
+        self.monitor.apply_wddm(1.0, dict(adapters={'luid': dict(dedicated=7*top.GIB, shared=10*top.GIB)},
+                                          processes={100: dict(dedicated=6*top.GIB, shared=10*top.GIB)}))
+        feed(self.monitor.sources[0], 1.0, [released(1, 100)])
+        lines = top.render(self.monitor.snapshot(2.0), 120, 30)
+        text = plain(lines)
+        self.assertIn('shared 10.0 GiB', text)
+        self.assertNotIn('shared GPU memory', text)
+        self.assertFalse(any(top.YELLOW in line for line in lines if 'shared' in line))
+
+    def test_servers_are_found_by_their_process_on_any_port(self):
+        names = {10: 'ninfer-serve.exe', 11: 'LLAMA-SERVER.EXE', 12: 'python.exe', 13: None}
+        added = self.monitor.discover(0.0, {8195: 10, 9000: 11, 8000: 12, 445: 13, 1: 10}, names)
+        self.assertEqual([source.port for source in added], [8195, 9000])            # port 1 is configured already
+        self.assertEqual([source.port for source in self.monitor.sources], [1, 8195, 9000])
+        self.assertEqual([text for _, _, text in self.monitor.events],
+                         ['found LLAMA-SERVER.EXE listening on :9000', 'found ninfer-serve.exe listening on :8195'])
+        self.assertEqual(self.monitor.discover(5.0, {8195: 10, 9000: 11}, names), [])     # nothing new
+
+    def test_a_discovered_server_is_dropped_when_its_process_is_gone(self):
+        configured = self.monitor.sources[0]
+        found = self.monitor.discover(0.0, {8195: 10}, {10: 'ninfer-serve.exe'})[0]
+        self.monitor.discover(5.0, {}, {})                           # never polled yet: kept until it is known to be offline
+        self.assertIn(found, self.monitor.sources)
+        found.ingest(6.0, dict(slots=(None, None, 'connection refused')))
+        configured.ingest(6.0, dict(slots=(None, None, 'connection refused')))
+        self.monitor.discover(10.0, {8195: 10}, {10: 'ninfer-serve.exe'})                 # offline but restarting: kept
+        self.assertIn(found, self.monitor.sources)
+        self.monitor.discover(15.0, {8195: 99}, {99: 'python.exe'})                       # another program took the port
+        self.assertEqual(self.monitor.sources, [configured])                              # a configured server always stays
+        self.assertTrue(found.retired)
+
+    def test_default_ports_that_never_answered_leave_the_footer_while_a_server_is_watched(self):
+        monitor = top.Monitor(top.parse_options(['--no-gpu']))                # the built-in list: 8080, 8193, 8194, Ollama
+        refused = dict(slots=(None, None, 'connection refused'))
+        for source in monitor.sources[:3]:
+            source.ingest(0.0, refused)
+        monitor.sources[3].ingest(0.0, dict(ps=(None, None, 'connection refused')))
+        footer = plain(top.render(monitor.snapshot(1.0), 120, 30)).split('\n')[-1]
+        self.assertIn('offline: :8080, :8193, :8194, Ollama :11434', footer)    # nothing is watched: say what was tried
+        found = monitor.discover(1.0, {8195: 10}, {10: 'ninfer-serve.exe'})[0]
+        feed(found, 2.0, [released(1, 100)])
+        feed(monitor.sources[2], 2.0, [released(1, 100)])                      # :8194 answers once ...
+        monitor.snapshot(2.5)
+        monitor.sources[2].ingest(3.0, refused)                                # ... and goes away
+        footer = plain(top.render(monitor.snapshot(4.0), 120, 30)).split('\n')[-1]
+        self.assertIn('offline: :8194', footer)                                # a server that was there is worth a line
+        self.assertNotIn(':8080', footer)
+        self.assertNotIn('Ollama', footer)
+        explicit = top.Monitor(top.parse_options(['--no-gpu', '--no-ollama', '--llamacpp-url', 'http://127.0.0.1:7']))
+        explicit.sources[0].ingest(0.0, refused)
+        feed(explicit.discover(1.0, {8195: 10}, {10: 'ninfer-serve.exe'})[0], 2.0, [released(1, 100)])
+        self.assertIn('offline: :7', plain(top.render(explicit.snapshot(3.0), 120, 30)).split('\n')[-1])    # asked for by URL
+
+    def test_an_event_with_a_key_replaces_its_earlier_row(self):
+        self.monitor.event(1.0, 'warn', 'first', key='k')
+        self.monitor.event(2.0, 'info', 'other')
+        self.monitor.event(3.0, 'info', 'second', key='k')
+        self.assertEqual([text for _, _, text in self.monitor.events], ['second', 'other'])
 
     def test_thermal_throttling_is_an_event_but_power_capping_is_not(self):
         self.monitor.apply_gpus(0.0, self.gpu(70, ['power cap']))
@@ -879,6 +1011,462 @@ class WindowsApis(unittest.TestCase):
         self.assertIn('processes', sample)
         for values in sample['adapters'].values():
             self.assertGreaterEqual(values['dedicated'], 0)
+
+
+# ---------------------------------------------------------------- other engines and newer llama.cpp builds
+
+def load_jsonl(name):
+    with open(os.path.join(FIXTURES, name), encoding='utf-8') as handle:
+        return [json.loads(line) for line in handle]
+
+
+NINFER_PROPS = dict(model_alias='inkling2-mini', build_info='ninfer 2026-11-25.3+5fe3107 (nvcc 13.4.92)', total_slots=1,
+                    default_generation_settings=dict(n_ctx=98304))
+
+
+def feed_ninfer(source, record, version='2026-11-25.3+5fe3107'):
+    raw = dict(slots=(200, [record['slot']], None), slots_received=record['t'], ninfer_version=version)
+    if source.engine == 'NInfer':                 # as in fetch(): /stats is read once the engine is known
+        raw['stats'] = record['stats']
+    if 'metrics' in record:
+        raw['metrics'] = (200, record['metrics'], None)
+    if source.props is None:
+        raw['props'] = (200, NINFER_PROPS, None)
+    source.ingest(record['t'], raw)
+    return source.view(record['t'])
+
+
+class RecordedNInfer(unittest.TestCase):
+    """A read-only capture of NInfer 2026-11-25.3 (GET /slots and /stats at 1 Hz) and its own request figures."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.records = load_jsonl('ninfer-20261125.jsonl')
+        with open(os.path.join(FIXTURES, 'ninfer-20261125-truth.json'), encoding='utf-8') as handle:
+            cls.truth = {row['request']: row for row in json.load(handle)}
+
+    def replay(self):
+        events = []
+        source = top.LlamaCppSource('http://127.0.0.1:8195', 1.0, None, lambda now, level, text: events.append(text))
+        views = [(record, feed_ninfer(source, record)) for record in self.records]
+        return source, views, events
+
+    def test_the_engine_is_named_from_what_it_says_about_itself(self):
+        source, views, events = self.replay()
+        self.assertEqual((views[-1][1]['engine'], views[-1][1]['engine_version']), ('NInfer', '2026-11-25.3+5fe3107'))
+        self.assertEqual(events, ['NInfer 127.0.0.1:8195 online'])
+        snap = snapshot_with(source, self.records[-1]['t'])
+        self.assertIn('NInfer 127.0.0.1:8195', plain(top.render(snap, 120, 30)))
+
+    def test_every_processing_sample_is_a_running_request_with_a_phase(self):
+        _, views, _ = self.replay()
+        processing = [view['slots'][0] for record, view in views[1:] if record['slot']['is_processing']]
+        self.assertGreater(len(processing), 100)
+        self.assertTrue(all(slot['running'] for slot in processing))
+        self.assertEqual({slot['phase'] for slot in processing}, {'prefill', 'decode'})
+        self.assertTrue(all(slot['input'] is not None and slot['input_basis'] == 'engine' for slot in processing))
+
+    def test_a_cold_prefill_shows_real_progress_and_rate(self):
+        _, views, _ = self.replay()
+        truth = self.truth[42]                                              # 33 120 tokens, nothing cached
+        during = [view['slots'][0] for record, view in views if truth['start']+1 < record['t'] < truth['start']+30]
+        self.assertTrue(all(slot['phase'] == 'prefill' for slot in during))
+        self.assertTrue(all((slot['input'], slot['cached'], slot['new_total']) == (33120, 0, 33120) for slot in during))
+        done = [slot['processed'] for slot in during]
+        self.assertEqual(done, sorted(done))
+        self.assertGreater(done[-1], 25000)
+        rates = [slot['prefill_rate'] for slot in during[10:] if slot['prefill_rate'] is not None]
+        self.assertGreater(len(rates), 10)
+        self.assertLess(abs(sum(rates)/len(rates)-truth['prefill_rate'])/truth['prefill_rate'], 0.2)
+        text = plain([top.input_line(during[-1], 'prefill', 120)])
+        self.assertIn("input   33'120 tok = 0 cached (0.0%) + 33'120 new", text)
+        self.assertIn("/33'120", text)
+
+    def test_live_decode_rate_matches_the_servers_own_figure(self):
+        _, views, _ = self.replay()
+        for request in (40, 41):                                            # 1 000 output tokens each
+            truth = self.truth[request]
+            rates = [view['slots'][0]['decode_rate'] for record, view in views
+                     if truth['start']+5 < record['t'] < truth['end']-2 and view['slots'][0]['decode_rate'] is not None]
+            self.assertGreater(len(rates), 20)
+            self.assertLess(abs(sum(rates)/len(rates)-truth['decode_rate'])/truth['decode_rate'], 0.08, request)
+
+    def test_history_has_input_and_cache_of_every_request(self):
+        source, _, _ = self.replay()
+        seen = {(row['input'], row['cached']) for row in source.history}
+        for truth in self.truth.values():
+            self.assertIn((truth['prompt'], truth['cache']), seen, truth['request'])
+        self.assertTrue(all(row['source'] == 'slots' and not row['prefill_exact'] for row in source.history))
+
+    def test_counter_slices_are_not_presented_as_last_request_rates(self):
+        source, views, _ = self.replay()
+        self.assertEqual(views[-1][1]['metrics_last'], dict(gen=None, prompt=None))
+        self.assertEqual(len(source.metric_events), 0)
+
+
+class OtherEngines(unittest.TestCase):
+    def source(self):
+        return top.LlamaCppSource('http://127.0.0.1:8193', 0.5, None, lambda *args: None)
+
+    def bare(self, processing, tokens):
+        """A /slots entry as engines without llama.cpp's counters send it (Strata: four fields)."""
+        return dict(id=0, n_ctx=204800, is_processing=processing, n_prompt_tokens=tokens)
+
+    def test_requests_are_found_without_task_ids_and_missing_progress_is_said_so(self):
+        source = self.source()
+        props = dict(build_info='Strata 0.1.58', default_generation_settings=dict(n_ctx=204800))
+        source.ingest(0.0, dict(slots=(200, [self.bare(False, 0)], None), slots_received=0.0, props=(200, props, None)))
+        for now in (0.5, 1.0, 1.5):
+            source.ingest(now, dict(slots=(200, [self.bare(True, 5000)], None), slots_received=now))
+        view = source.view(1.5)
+        slot = view['slots'][0]
+        self.assertEqual((view['engine'], view['engine_version']), ('Strata', '0.1.58'))
+        self.assertEqual((slot['running'], slot['phase'], slot['input'], slot['processed'], slot['decoded']),
+                         (True, 'busy', 5000, None, None))
+        self.assertTrue(slot['start_seen'])
+        text = plain(top.render(snapshot_with(source, 1.5), 120, 30))
+        self.assertIn('phase and progress not reported by this server', text)
+        self.assertNotIn('cached prefix kept for reuse', text)
+        source.ingest(2.0, dict(slots=(200, [self.bare(False, 5200)], None), slots_received=2.0))
+        self.assertEqual((source.history[0]['task'], source.history[0]['status']), (1, 'done'))
+
+    def test_ninfer_is_recognised_and_polled_over_http(self):
+        def stats(prefill, decode, **scheduler):
+            return dict(counters=dict(computed_prefill_tokens=prefill, committed_decode_tokens=decode),
+                        scheduler=dict(dict(running=0, prefilling=0, decode_ready=0), **scheduler))
+
+        def slot(processing, tokens, cached):
+            return [dict(id=0, n_ctx=98304, is_processing=processing, n_prompt_tokens=tokens, n_prompt_tokens_cache=cached)]
+
+        server = FakeServer()
+        server.ninfer = dict(version='2026-11-25.3+test', stats=stats(0, 0))
+        server.slots = slot(False, 0, 0)
+        events = []
+        source = top.LlamaCppSource(server.url, 0.5, None, lambda now, level, text: events.append(text))
+        try:
+            source.ingest(0.0, source.fetch(0.0))                    # the header names the engine on the first reply
+            self.assertEqual((source.engine, source.engine_version), ('NInfer', '2026-11-25.3+test'))
+            self.assertEqual(events, [f'NInfer 127.0.0.1:{server.port} online'])
+            self.assertNotIn('/stats', server.hits)
+            source.ingest(0.5, source.fetch(0.5))
+            self.assertIn('/stats', server.hits)
+            server.slots, server.ninfer['stats'] = slot(True, 1000, 200), stats(300, 0, running=1, prefilling=1)
+            source.ingest(1.0, source.fetch(1.0))
+            view = source.view(1.0)['slots'][0]
+            self.assertEqual((view['phase'], view['input'], view['cached'], view['new_total'], view['processed'], view['start_seen']),
+                             ('prefill', 1000, 200, 800, 300, True))
+            server.ninfer['stats'] = stats(800, 5, running=1, decode_ready=1)
+            source.ingest(1.5, source.fetch(1.5))
+            view = source.view(1.5)['slots'][0]
+            self.assertEqual((view['phase'], view['processed'], view['decoded'], view['occupancy']), ('decode', 800, 5, 1005))
+        finally:
+            source.client.close()
+            server.close()
+
+    def test_two_requests_back_to_back_are_told_apart_by_the_prompt(self):
+        adapter = top.SlotAdapter()
+        tasks = []
+        for tokens, cached in ((2474, 2462), (2474, 2462), (2611, 2561), (2611, 2561)):
+            values = top.slot_values(dict(id=0, n_ctx=98304, is_processing=True, n_prompt_tokens=tokens, n_prompt_tokens_cache=cached))
+            tasks.append(adapter.apply([values])[0]['task'])
+        self.assertEqual(tasks, [1, 1, 2, 2])
+
+    def test_llama_cpp_slots_pass_through_unchanged(self):
+        values = top.slot_values(busy(task=7, cached=10, processed=5, decoded=1))
+        self.assertEqual(top.SlotAdapter().apply([dict(values)]), [values])
+
+    def test_waiting_requests_are_shown(self):
+        source = self.source()
+        metrics = {'llamacpp:requests_deferred': 2.0, 'llamacpp:requests_processing': 1.0}
+        view = feed(source, 0.0, [busy(task=1, cached=0, processed=10, decoded=3)], metrics)
+        self.assertEqual(view['waiting'], 2)
+        self.assertIn('2 waiting', plain(top.render(snapshot_with(source, 0.0), 120, 30)))
+
+
+def strata_live(state='idle', prompt_tokens=None, reused=None, read=None, generated=None, elapsed=None, queued=0):
+    """The `live` block of PolyStrata's GET /metrics (serve/server.py metrics(), v0.2.20-poly.5)."""
+    busy = state in ('reading', 'generating')
+    return dict(state=state, queued=queued, phase=None, prompt_tokens=prompt_tokens if busy else None,
+                prompt_read=read if state == 'reading' else None,
+                prompt_total=prompt_tokens if state == 'reading' else None, generated=generated if busy else None,
+                elapsed_s=elapsed if busy else None, reused=reused if busy else None)
+
+
+def strata_metrics(live, requests=(), at=1795700000.0):
+    return dict(engine=dict(version='0.1.66', expert_slots=1077, expert_cache_mib=3444, drafting='off'),
+                live=live, requests=list(requests), time=at)
+
+
+class PolyStrata(unittest.TestCase):
+    """PolyStrata v0.2.20-poly.5: four-field /slots, the running request and the finished ones in JSON /metrics."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(FIXTURES, 'polystrata-20261126.json'), encoding='utf-8-sig') as handle:
+            cls.capture = json.load(handle)
+
+    def source(self):
+        events = []
+        source = top.LlamaCppSource('http://127.0.0.1:8196', 0.5, None, lambda now, level, text: events.append(text))
+        source.test_events = events
+        return source
+
+    def ingest(self, source, now, live=None, requests=(), metrics=None, processing=None):
+        state = (live or {}).get('state')
+        slot = dict(id=0, n_ctx=139264, is_processing=state in ('reading', 'generating') if processing is None else processing,
+                    n_prompt_tokens=(live or {}).get('prompt_tokens') or 0)
+        raw = dict(slots=(200, [slot], None), slots_received=now,
+                   strata=metrics if metrics is not None else strata_metrics(live, requests))
+        if source.props is None:
+            raw['props'] = (200, dict(model_alias='inkling2-mini', total_slots=1,
+                                      default_generation_settings=dict(n_ctx=139264)), None)
+            raw['health_info'] = dict(status='ok', service='strata', loaded=True)
+        source.ingest(now, raw)
+        return source.view(now)
+
+    def test_the_engine_and_its_finished_requests_come_from_the_capture(self):
+        source = self.source()
+        view = self.ingest(source, 0.0, metrics=self.capture['metrics'])
+        self.assertEqual((view['engine'], view['engine_version']), ('Strata', '0.1.66'))
+        self.assertEqual(source.test_events, ['Strata 127.0.0.1:8196 online'])
+        rows = view['history']
+        self.assertEqual([(r['input'], r['cached'], r['new'], r['output']) for r in rows],
+                         [(7673, 6043, 1630, 136), (6044, 5674, 370, 60), (5603, 0, 5603, 72)])
+        newest = rows[0]
+        self.assertEqual((newest['source'], newest['status'], newest['prefill_exact'], newest['decode_exact']), ('metrics', 'done', True, True))
+        self.assertAlmostEqual(newest['prefill_rate'], 1630/2.4625, places=3)
+        self.assertEqual(newest['decode_rate'], 50.4)
+        self.assertEqual(view['strata']['hit_rate'], 0.888)
+        self.assertEqual(view['slots'][0]['last']['input'], 7673)          # shown although InferDeck saw none of them
+        again = self.ingest(source, 1.0, metrics=self.capture['metrics'])
+        self.assertEqual(len(again['history']), 3)                         # the same records are not added twice
+
+    def test_a_running_request_has_phase_progress_and_rates_and_one_exact_history_row(self):
+        source = self.source()
+        self.ingest(source, 0.0, strata_live())
+        reading = dict(state='reading', prompt_tokens=10000, reused=4000)
+        self.ingest(source, 1.0, strata_live(read=4000, elapsed=0.1, **reading))
+        slot = self.ingest(source, 2.0, strata_live(read=7000, elapsed=1.1, **reading))['slots'][0]
+        self.assertEqual((slot['phase'], slot['running'], slot['input'], slot['cached'], slot['new_total'], slot['processed']),
+                         ('prefill', True, 10000, 4000, 6000, 3000))
+        self.assertTrue(slot['start_seen'])
+        slot = self.ingest(source, 3.0, strata_live(read=9500, elapsed=2.1, **reading))['slots'][0]
+        self.assertEqual(slot['processed'], 5500)
+        self.assertAlmostEqual(slot['prefill_rate'], 5500/2.0, delta=1.0)          # 0 at t=1 to 5 500 at t=3
+        generating = dict(state='generating', prompt_tokens=10000, reused=4000)
+        self.ingest(source, 4.0, strata_live(generated=20, elapsed=3.1, **generating))
+        slot = self.ingest(source, 5.0, strata_live(generated=70, elapsed=4.1, **generating))['slots'][0]
+        self.assertEqual((slot['phase'], slot['processed'], slot['decoded'], slot['occupancy']), ('decode', 6000, 70, 10070))
+        self.assertAlmostEqual(slot['decode_rate'], 50.0, delta=0.5)
+        record = dict(id='a1', time=1795699995.0, duration_s=4.6, finish='stop', prompt_tokens=10000, prompt_total=10000,
+                      prompt_read=6000, reused=4000, output_tokens=80, prompt_ms=3000.0, decode_ms=1600.0, decode_tok_s=50.0,
+                      hit_rate=0.9, drafts_offered=0, drafts_accepted=0)
+        view = self.ingest(source, 6.0, strata_live(), requests=[record])
+        self.assertEqual(len(view['history']), 1)
+        row = view['history'][0]
+        self.assertEqual((row['task'], row['source'], row['input'], row['cached'], row['new'], row['output'], row['status']),
+                         (1, 'metrics', 10000, 4000, 6000, 80, 'done'))
+        self.assertEqual((row['prefill_rate'], row['decode_rate'], row['prefill_s'], row['decode_s']), (2000.0, 50.0, 3.0, 1.6))
+        text = plain(top.render(snapshot_with(source, 6.0), 120, 30))
+        self.assertIn("1'077 cached on the GPU (3.4 GiB)", text)
+        self.assertIn('last request 90.0% of expert uses from VRAM', text)
+
+    def test_back_to_back_requests_are_told_apart_by_the_elapsed_time(self):
+        source = self.source()
+        self.ingest(source, 0.0, strata_live())
+        self.ingest(source, 1.0, strata_live('generating', 5000, 4000, generated=30, elapsed=3.0))
+        view = self.ingest(source, 1.5, strata_live('reading', 5000, 4000, read=4500, elapsed=0.2))
+        self.assertEqual(view['slots'][0]['task'], 2)
+        self.assertEqual((view['history'][0]['task'], view['history'][0]['end_seen']), (1, False))
+
+    def test_the_live_state_wins_over_a_slot_list_read_just_before(self):
+        source = self.source()
+        self.ingest(source, 0.0, strata_live())
+        slot = self.ingest(source, 1.0, strata_live('reading', 3000, 0, read=1000, elapsed=0.5), processing=False)['slots'][0]
+        self.assertEqual((slot['running'], slot['phase'], slot['processed']), (True, 'prefill', 1000))
+
+    def test_polystrata_is_recognised_over_http_and_its_json_metrics_are_read_every_poll(self):
+        server = FakeServer()
+        server.strata = strata_metrics(strata_live())
+        server.slots = [dict(id=0, n_ctx=139264, is_processing=False, n_prompt_tokens=0)]
+        source = top.LlamaCppSource(server.url, 0.5, None, lambda *args: None)
+        try:
+            source.ingest(0.0, source.fetch(0.0))
+            self.assertEqual(source.engine, 'Strata')
+            self.assertIn('/health', server.hits)
+            raw = source.fetch(0.5)
+            self.assertIn('strata', raw)
+            self.assertNotIn('metrics', raw)                               # not parsed as Prometheus text
+            source.ingest(0.5, raw)
+            self.assertEqual((source.view(0.5)['engine_version'], source.view(0.5)['metrics_status']), ('0.1.66', 'ok'))
+        finally:
+            source.client.close()
+            server.close()
+
+    def test_the_engine_child_is_found_behind_the_python_listener(self):
+        table = {50: (1, 'python.exe'), 100: (50, 'python.exe'), 200: (100, 'strata-poly.exe'), 201: (100, 'strata-vision.exe'),
+                 300: (1, 'pythonw.exe'), 400: (1, 'llama-server.exe'), 500: (400, 'strata.exe')}
+        self.assertEqual(top.strata_engines({100, 300, 400}, table), {100: (200, 'strata-poly.exe')})
+
+    def test_discovery_and_process_figures_use_the_engine_and_a_new_engine_is_no_restart(self):
+        monitor = top.Monitor(top.parse_options(['--no-gpu', '--no-ollama', '--llamacpp-url', 'http://127.0.0.1:1']))
+        names, engines = {100: 'python.exe', 300: 'python.exe'}, {100: (200, 'strata-poly.exe')}
+        added = monitor.discover(0.0, {8196: 100, 8000: 300}, names, engines)
+        self.assertEqual([source.port for source in added], [8196])
+        self.assertEqual(monitor.events[0][2], 'found strata-poly.exe (python.exe) listening on :8196')
+        describe = lambda pid: dict(pid=pid, name='strata-poly.exe' if pid >= 200 else 'python.exe')
+        monitor.apply_ports(1.0, {8196: 100}, describe, engines)
+        self.assertEqual((monitor.pids[8196], monitor.processes[8196]['pid']), (100, 200))
+        before = len(monitor.events)
+        monitor.apply_ports(2.0, {8196: 100}, describe, {100: (201, 'strata-poly.exe')})
+        self.assertEqual(monitor.processes[8196]['pid'], 201)
+        self.assertEqual(len(monitor.events), before)                       # no "server process changed"
+        source = next(s for s in monitor.sources if s.port == 8196)
+        source.ingest(3.0, dict(slots=(200, [dict(id=0, n_ctx=139264, is_processing=False, n_prompt_tokens=0)], None),
+                                slots_received=3.0, strata=strata_metrics(strata_live()),
+                                props=(200, dict(model_alias='inkling2-mini'), None), health_info=dict(service='strata')))
+        self.assertIn('PolyStrata 127.0.0.1:8196', plain(top.render(monitor.snapshot(3.0), 120, 30)))
+
+
+class NewerLlamaCpp(unittest.TestCase):
+    """llama.cpp b12651 no longer logs 'new prompt … task.n_tokens', 'cached n_tokens' and 'init sampler'."""
+
+    def read_log(self, path):
+        log = top.LlamaLog(path, 0.0)
+        while True:
+            chunk = log.read()
+            if chunk is None:
+                return log
+            log.parse(chunk[0], 1000.0, live=False)
+
+    def test_requests_are_recognised_in_the_b12651_log(self):
+        log = self.read_log(os.path.join(FIXTURES, 'b12651-server.log'))
+        self.assertEqual(sorted(log.tasks), [4716, 5158, 5234])
+        self.assertTrue(all(record['done'] for record in log.tasks.values()))
+        record = log.tasks[5234]
+        self.assertEqual((record['prompt_new'], record['eval_tokens'], record['ctx_end'], record['input_derived']),
+                         (33280, 78, 65965, 65888))
+        self.assertEqual(log.tasks[4716]['input_derived'], 33120)
+
+    def test_logged_progress_fractions_bound_the_input_length(self):
+        points = self.read_log(os.path.join(FIXTURES, 'b12651-server.log')).tasks[5234]['progress_points']
+        for count in (1, 3, 10, len(points)):
+            low, high = top.input_bounds(32608, points[:count])
+            self.assertTrue(low <= 65888 <= high, (count, low, high))
+        self.assertLess(high-low, 0.002*65888)
+        self.assertIsNone(top.input_bounds(None, points))
+        self.assertIsNone(top.input_bounds(0, []))
+
+    def test_prefill_shows_the_bounded_length_as_approximate(self):
+        source = top.LlamaCppSource('http://127.0.0.1:8195', 0.5, None, lambda *args: None)
+        source.log = top.LlamaLog('unused.log', 0.0)
+        lines = [b'1.00.000.000 I slot launch_slot_: id  0 | task 9 | processing task, is_child = 0',
+                 b'1.02.000.000 I slot print_timing: id  0 | task 9 | prompt processing, n_tokens =   2048, progress = 0.53, t =   2.00 s / 1024.00 tokens per second',
+                 b'1.04.000.000 I slot print_timing: id  0 | task 9 | prompt processing, n_tokens =   4096, progress = 0.56, t =   4.00 s / 1024.00 tokens per second']
+        source.log.parse(b'\n'.join(lines)+b'\n', 0.0, live=False)
+        view = feed(source, 5.0, [busy(task=9, cached=32608, processed=4096, occupancy=37216, decoded=0)])
+        slot = view['slots'][0]                  # true length 65 888: (32608+4096)/65888 = 0.557
+        self.assertTrue(slot['input_approx'])
+        self.assertLess(abs(slot['input']-65888)/65888, 0.02)
+        text = plain([top.input_line(slot, 'prefill', 120)])
+        self.assertIn('input   ≈ 6', text)
+        self.assertIn("32'608 cached", text)
+
+    def test_a_wide_bound_shows_only_the_logged_fraction(self):
+        source = top.LlamaCppSource('http://127.0.0.1:8195', 0.5, None, lambda *args: None)
+        source.log = top.LlamaLog('unused.log', 0.0)
+        source.log.parse(b'1.00.000.000 I slot launch_slot_: id  0 | task 9 | processing task, is_child = 0\n'
+                         b'1.02.000.000 I slot print_timing: id  0 | task 9 | prompt processing, n_tokens =   1323, '
+                         b'progress = 0.04, t =   3.73 s / 354.33 tokens per second\n', 0.0, live=False)
+        slot = feed(source, 5.0, [busy(task=9, cached=0, processed=1323, occupancy=1835, decoded=0)])['slots'][0]
+        self.assertIsNone(slot['input'])
+        self.assertEqual(slot['progress'], 0.04)
+        text = plain([top.input_line(slot, 'prefill', 120)])
+        self.assertIn("≥ 1'835", text)
+        self.assertIn('4% of the input (server log)', text)
+
+    def test_a_log_without_recognised_requests_is_reported(self):
+        source = top.LlamaCppSource('http://127.0.0.1:8195', 0.5, None, lambda *args: None)
+        source.log = top.LlamaLog('unused.log', 0.0)
+        source.log.parse(b''.join(b'1.00.000.%03d I slot some_function: id  0 | task 9 | a line of a future format\n' % n
+                                  for n in range(25)), 0.0, live=False)
+        view = feed(source, 5.0, [busy(task=9, cached=0, processed=10, decoded=0)])
+        self.assertEqual(view['log']['state'], 'no request lines')
+        self.assertIn('log no request lines', plain(top.render(snapshot_with(source, 5.0), 120, 30)))
+
+    def test_polled_b12651_requests_get_exact_figures_from_metrics(self):
+        source = top.LlamaCppSource('http://127.0.0.1:8195', 1.0, None, lambda *args: None)
+        replay(source, load_jsonl('b12651-slots.jsonl'))
+        rows = {row['task']: row for row in source.history}
+        self.assertEqual((rows[5234]['input'], rows[5234]['cached'], rows[5234]['new']), (65888, 32608, 33280))
+        self.assertTrue(rows[5234]['prefill_exact'])
+        self.assertAlmostEqual(rows[5234]['prefill_s'], 109.3, delta=0.1)
+        self.assertEqual((rows[5935]['input'], rows[5935]['new']), (82272, 16896))
+        self.assertEqual(source.engine, 'llama.cpp')
+
+
+class Headline(unittest.TestCase):
+    def test_led_temperature_is_three_rows_of_nine_columns(self):
+        for value in (None, 7, 64, 99, 100, 123):
+            rows = top.led_temperature(value, top.GREEN, ghost=False)
+            self.assertEqual([top.visible(row) for row in rows], [9, 9, 9], value)
+        blank = [top.ANSI.sub('', row) for row in top.led_temperature(None, top.GREEN, ghost=False)]
+        self.assertEqual(blank, [' '*9]*3)
+        below, above = (plain(top.led_temperature(v, top.GREEN, ghost=False)) for v in (99, 100))
+        self.assertTrue(all(line[0] == ' ' for line in below.split('\n')))               # no leading 1 below 100
+        self.assertTrue(all(line[0] != ' ' for line in above.split('\n')[:2]))
+
+    def test_temperature_fields_show_now_peak_and_watts(self):
+        snap = demo_frame(120, 30, 40.0)
+        rows = top.temperature_fields(snap, ghost=False)
+        self.assertEqual([top.visible(row) for row in rows], [2*top.LED_TEMP_WIDTH+2]*3)
+        text = [top.ANSI.sub('', row) for row in rows]
+        self.assertIn('GPU°C', text[0])
+        self.assertIn('CPU°C', text[0])
+        self.assertRegex(text[1], r'pk ?\d+ .*pk ?\d+')
+        self.assertRegex(text[2], r'\d+ W .*\d+ W')
+        snap['cpu']['temp'] = None                                                      # no CPU sensor: one field
+        self.assertEqual(top.visible(top.temperature_fields(snap, ghost=False)[0]), top.LED_TEMP_WIDTH)
+        snap['gpus'] = []
+        self.assertIsNone(top.temperature_fields(snap))
+
+    def test_headline_keeps_its_width_with_and_without_temperatures(self):
+        for width in (100, 117, 118, 120, 160):
+            for at in (21.0, 40.0, 60.0):
+                lines = top.render(demo_frame(width, 30, at), width, 30)
+                self.assertEqual({top.visible(line) for line in lines}, {width}, (width, at))
+                text = plain(lines)
+                self.assertEqual('GPU°C' in text, width >= 118, (width, at))
+
+    def test_a_five_character_rate_fits_beside_the_temperatures(self):
+        source = top.LlamaCppSource('http://127.0.0.1:8194', 0.5, None, lambda *args: None)
+        base = dict(slot=0, source='metrics', output=50, ctx_end=None, n_predict=None, decode_s=2.0, decode_rate=111.9,
+                    prefill_exact=True, decode_exact=True, output_exact=True, status='done')
+        source.history.appendleft(dict(base, task=1, end=1.0, input=33120, cached=0, new=33120, prefill_s=80.5, prefill_rate=411.4))
+        feed(source, 3.0, [busy(task=2, cached=64783, processed=32, decoded=40)])
+        monitor = top.Monitor(top.parse_options(['--no-gpu', '--no-ollama', '--llamacpp-url', source.url]))
+        monitor.sources = [source]
+        monitor.apply_gpus(3.0, [dict(index=0, name='GPU', vram_total=8*top.GIB, vram_used=6*top.GIB, util=50, temperature=64,
+                                      power=38.0, power_limit=85.0, clock_sm=2000, slowdown=102, throttle=[])])
+        monitor.apply_sensors(3.0, dict(cpu_temp=82.0, cpu_power=38.0, zone='z', zones=['z']))
+        text = plain(top.render(monitor.snapshot(3.5), 120, 30))
+        self.assertIn('last done 111.9 ', text)
+        self.assertIn('last done 411.4 ', text)
+        self.assertIn('GPU°C', text)
+        legend = next(line for line in text.split('\n') if 'tok/s · live' in line)
+        self.assertNotIn('prefill', legend.replace('PREFILL', ''))            # 32 new tokens: no prefill average shown
+
+    def test_tiny_prefill_rates_are_marked_and_not_used_as_last_done(self):
+        source = top.LlamaCppSource('http://127.0.0.1:8195', 0.5, None, lambda *args: None)
+        base = dict(slot=0, source='metrics', output=50, ctx_end=None, n_predict=None, decode_s=2.0, decode_rate=25.0,
+                    prefill_exact=True, decode_exact=True, output_exact=True, status='done')
+        source.history.appendleft(dict(base, task=1, end=1.0, input=33120, cached=0, new=33120, prefill_s=97.4, prefill_rate=340.0))
+        source.history.appendleft(dict(base, task=2, end=2.0, input=33204, cached=33185, new=19, prefill_s=0.55, prefill_rate=34.8))
+        feed(source, 3.0, [released(2, 33260)])
+        text = plain(top.render(snapshot_with(source, 3.0), 120, 30))
+        self.assertIn('(34.8)', text)
+        prefill_row = next(line for line in text.split('\n') if ' prefill ' in line and 'tok/s' in line)
+        self.assertIn('last done 340.0', prefill_row)
 
 
 if __name__ == '__main__':

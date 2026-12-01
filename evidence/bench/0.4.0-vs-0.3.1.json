@@ -1,0 +1,2087 @@
+{
+ "seconds": 75.8,
+ "logical_cpus": 16,
+ "measured_at": "2026-11-25 18:33:18",
+ "processes": [
+  {
+   "label": "reference-0.3.1",
+   "pid": 2416,
+   "command": "python -B -X utf8 <reference-0.3.1>\\inferdeck.py --llamacpp-url http://127.0.0.1:8195 --no-ollama",
+   "cpu_seconds": 0.469,
+   "cpu_percent_of_one_core": 0.618,
+   "cpu_percent_normalized": 0.0386,
+   "private_mib_mean": 42.4,
+   "private_mib_max": 42.5,
+   "working_set_mib_mean": 53.8,
+   "working_set_mib_max": 53.9,
+   "threads": 9,
+   "output_bytes_per_second": 1570,
+   "samples": [
+    {
+     "t": 1.05,
+     "cpu": 0.28125,
+     "private": 44474368,
+     "working_set": 56360960,
+     "threads": 7
+    },
+    {
+     "t": 2.1,
+     "cpu": 0.28125,
+     "private": 44474368,
+     "working_set": 56360960,
+     "threads": 7
+    },
+    {
+     "t": 3.15,
+     "cpu": 0.28125,
+     "private": 44474368,
+     "working_set": 56377344,
+     "threads": 7
+    },
+    {
+     "t": 4.21,
+     "cpu": 0.296875,
+     "private": 44474368,
+     "working_set": 56377344,
+     "threads": 7
+    },
+    {
+     "t": 5.26,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56377344,
+     "threads": 7
+    },
+    {
+     "t": 6.31,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56377344,
+     "threads": 7
+    },
+    {
+     "t": 7.36,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56426496,
+     "threads": 7
+    },
+    {
+     "t": 8.41,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56426496,
+     "threads": 7
+    },
+    {
+     "t": 9.46,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56426496,
+     "threads": 7
+    },
+    {
+     "t": 10.51,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56430592,
+     "threads": 7
+    },
+    {
+     "t": 11.57,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56430592,
+     "threads": 7
+    },
+    {
+     "t": 12.62,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56430592,
+     "threads": 7
+    },
+    {
+     "t": 13.67,
+     "cpu": 0.34375,
+     "private": 44474368,
+     "working_set": 56430592,
+     "threads": 7
+    },
+    {
+     "t": 14.72,
+     "cpu": 0.359375,
+     "private": 44474368,
+     "working_set": 56430592,
+     "threads": 7
+    },
+    {
+     "t": 15.77,
+     "cpu": 0.359375,
+     "private": 44474368,
+     "working_set": 56430592,
+     "threads": 7
+    },
+    {
+     "t": 16.83,
+     "cpu": 0.375,
+     "private": 44474368,
+     "working_set": 56430592,
+     "threads": 7
+    },
+    {
+     "t": 17.88,
+     "cpu": 0.390625,
+     "private": 44474368,
+     "working_set": 56430592,
+     "threads": 7
+    },
+    {
+     "t": 18.93,
+     "cpu": 0.390625,
+     "private": 44474368,
+     "working_set": 56438784,
+     "threads": 7
+    },
+    {
+     "t": 19.99,
+     "cpu": 0.390625,
+     "private": 44474368,
+     "working_set": 56438784,
+     "threads": 7
+    },
+    {
+     "t": 21.04,
+     "cpu": 0.390625,
+     "private": 44474368,
+     "working_set": 56438784,
+     "threads": 7
+    },
+    {
+     "t": 22.09,
+     "cpu": 0.390625,
+     "private": 44474368,
+     "working_set": 56438784,
+     "threads": 7
+    },
+    {
+     "t": 23.14,
+     "cpu": 0.390625,
+     "private": 44544000,
+     "working_set": 56483840,
+     "threads": 9
+    },
+    {
+     "t": 24.2,
+     "cpu": 0.390625,
+     "private": 44544000,
+     "working_set": 56487936,
+     "threads": 9
+    },
+    {
+     "t": 25.25,
+     "cpu": 0.390625,
+     "private": 44544000,
+     "working_set": 56492032,
+     "threads": 9
+    },
+    {
+     "t": 26.3,
+     "cpu": 0.40625,
+     "private": 44544000,
+     "working_set": 56492032,
+     "threads": 9
+    },
+    {
+     "t": 27.35,
+     "cpu": 0.421875,
+     "private": 44544000,
+     "working_set": 56492032,
+     "threads": 9
+    },
+    {
+     "t": 28.4,
+     "cpu": 0.421875,
+     "private": 44544000,
+     "working_set": 56492032,
+     "threads": 9
+    },
+    {
+     "t": 29.46,
+     "cpu": 0.4375,
+     "private": 44544000,
+     "working_set": 56492032,
+     "threads": 9
+    },
+    {
+     "t": 30.51,
+     "cpu": 0.484375,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 31.56,
+     "cpu": 0.484375,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 32.61,
+     "cpu": 0.484375,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 33.66,
+     "cpu": 0.484375,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 34.72,
+     "cpu": 0.484375,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 35.77,
+     "cpu": 0.484375,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 36.82,
+     "cpu": 0.5,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 37.87,
+     "cpu": 0.5,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 38.92,
+     "cpu": 0.5,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 39.97,
+     "cpu": 0.5,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 41.02,
+     "cpu": 0.5,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 42.09,
+     "cpu": 0.5,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 43.14,
+     "cpu": 0.5,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 44.19,
+     "cpu": 0.5,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 45.24,
+     "cpu": 0.515625,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 46.29,
+     "cpu": 0.515625,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 47.35,
+     "cpu": 0.515625,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 48.4,
+     "cpu": 0.515625,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 49.45,
+     "cpu": 0.515625,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 50.5,
+     "cpu": 0.515625,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 51.55,
+     "cpu": 0.515625,
+     "private": 44544000,
+     "working_set": 56496128,
+     "threads": 9
+    },
+    {
+     "t": 52.6,
+     "cpu": 0.515625,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 53.66,
+     "cpu": 0.515625,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 54.71,
+     "cpu": 0.515625,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 55.76,
+     "cpu": 0.515625,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 56.81,
+     "cpu": 0.5625,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 57.86,
+     "cpu": 0.59375,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 58.91,
+     "cpu": 0.59375,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 59.96,
+     "cpu": 0.609375,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 61.01,
+     "cpu": 0.609375,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 62.07,
+     "cpu": 0.609375,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 63.13,
+     "cpu": 0.609375,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 64.18,
+     "cpu": 0.609375,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 65.23,
+     "cpu": 0.609375,
+     "private": 44433408,
+     "working_set": 56434688,
+     "threads": 6
+    },
+    {
+     "t": 66.28,
+     "cpu": 0.609375,
+     "private": 44433408,
+     "working_set": 56438784,
+     "threads": 6
+    },
+    {
+     "t": 67.34,
+     "cpu": 0.609375,
+     "private": 44433408,
+     "working_set": 56438784,
+     "threads": 6
+    },
+    {
+     "t": 68.4,
+     "cpu": 0.640625,
+     "private": 44433408,
+     "working_set": 56438784,
+     "threads": 6
+    },
+    {
+     "t": 69.46,
+     "cpu": 0.671875,
+     "private": 44433408,
+     "working_set": 56438784,
+     "threads": 6
+    },
+    {
+     "t": 70.53,
+     "cpu": 0.671875,
+     "private": 44433408,
+     "working_set": 56442880,
+     "threads": 6
+    },
+    {
+     "t": 71.59,
+     "cpu": 0.703125,
+     "private": 44433408,
+     "working_set": 56442880,
+     "threads": 6
+    },
+    {
+     "t": 72.64,
+     "cpu": 0.71875,
+     "private": 44433408,
+     "working_set": 56442880,
+     "threads": 6
+    },
+    {
+     "t": 73.7,
+     "cpu": 0.734375,
+     "private": 44433408,
+     "working_set": 56442880,
+     "threads": 6
+    },
+    {
+     "t": 74.76,
+     "cpu": 0.734375,
+     "private": 44433408,
+     "working_set": 56442880,
+     "threads": 6
+    },
+    {
+     "t": 75.83,
+     "cpu": 0.75,
+     "private": 44433408,
+     "working_set": 56442880,
+     "threads": 6
+    }
+   ]
+  },
+  {
+   "label": "new-0.4.0",
+   "pid": 34596,
+   "command": "python -B -X utf8 inferdeck.py --llamacpp-url http://127.0.0.1:8195 --no-ollama",
+   "cpu_seconds": 0.703,
+   "cpu_percent_of_one_core": 0.927,
+   "cpu_percent_normalized": 0.058,
+   "private_mib_mean": 44.2,
+   "private_mib_max": 44.2,
+   "working_set_mib_mean": 55.8,
+   "working_set_mib_max": 55.8,
+   "threads": 9,
+   "output_bytes_per_second": 5093,
+   "samples": [
+    {
+     "t": 1.05,
+     "cpu": 0.3125,
+     "private": 46301184,
+     "working_set": 58486784,
+     "threads": 7
+    },
+    {
+     "t": 2.1,
+     "cpu": 0.3125,
+     "private": 46301184,
+     "working_set": 58486784,
+     "threads": 7
+    },
+    {
+     "t": 3.15,
+     "cpu": 0.328125,
+     "private": 46301184,
+     "working_set": 58486784,
+     "threads": 7
+    },
+    {
+     "t": 4.21,
+     "cpu": 0.375,
+     "private": 46301184,
+     "working_set": 58486784,
+     "threads": 7
+    },
+    {
+     "t": 5.26,
+     "cpu": 0.390625,
+     "private": 46301184,
+     "working_set": 58486784,
+     "threads": 7
+    },
+    {
+     "t": 6.31,
+     "cpu": 0.390625,
+     "private": 46301184,
+     "working_set": 58486784,
+     "threads": 7
+    },
+    {
+     "t": 7.36,
+     "cpu": 0.40625,
+     "private": 46301184,
+     "working_set": 58486784,
+     "threads": 7
+    },
+    {
+     "t": 8.41,
+     "cpu": 0.421875,
+     "private": 46301184,
+     "working_set": 58486784,
+     "threads": 7
+    },
+    {
+     "t": 9.46,
+     "cpu": 0.421875,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 10.51,
+     "cpu": 0.421875,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 11.57,
+     "cpu": 0.421875,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 12.62,
+     "cpu": 0.421875,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 13.67,
+     "cpu": 0.421875,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 14.72,
+     "cpu": 0.453125,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 15.77,
+     "cpu": 0.46875,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 16.83,
+     "cpu": 0.53125,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 17.88,
+     "cpu": 0.53125,
+     "private": 46301184,
+     "working_set": 58490880,
+     "threads": 7
+    },
+    {
+     "t": 18.93,
+     "cpu": 0.546875,
+     "private": 46301184,
+     "working_set": 58494976,
+     "threads": 7
+    },
+    {
+     "t": 19.99,
+     "cpu": 0.546875,
+     "private": 46301184,
+     "working_set": 58494976,
+     "threads": 7
+    },
+    {
+     "t": 21.04,
+     "cpu": 0.546875,
+     "private": 46301184,
+     "working_set": 58494976,
+     "threads": 7
+    },
+    {
+     "t": 22.09,
+     "cpu": 0.546875,
+     "private": 46301184,
+     "working_set": 58494976,
+     "threads": 7
+    },
+    {
+     "t": 23.14,
+     "cpu": 0.546875,
+     "private": 46370816,
+     "working_set": 58540032,
+     "threads": 9
+    },
+    {
+     "t": 24.2,
+     "cpu": 0.5625,
+     "private": 46370816,
+     "working_set": 58544128,
+     "threads": 9
+    },
+    {
+     "t": 25.25,
+     "cpu": 0.5625,
+     "private": 46370816,
+     "working_set": 58548224,
+     "threads": 9
+    },
+    {
+     "t": 26.3,
+     "cpu": 0.5625,
+     "private": 46370816,
+     "working_set": 58548224,
+     "threads": 9
+    },
+    {
+     "t": 27.35,
+     "cpu": 0.578125,
+     "private": 46370816,
+     "working_set": 58548224,
+     "threads": 9
+    },
+    {
+     "t": 28.4,
+     "cpu": 0.59375,
+     "private": 46370816,
+     "working_set": 58548224,
+     "threads": 9
+    },
+    {
+     "t": 29.46,
+     "cpu": 0.625,
+     "private": 46370816,
+     "working_set": 58548224,
+     "threads": 9
+    },
+    {
+     "t": 30.51,
+     "cpu": 0.65625,
+     "private": 46370816,
+     "working_set": 58548224,
+     "threads": 9
+    },
+    {
+     "t": 31.56,
+     "cpu": 0.65625,
+     "private": 46370816,
+     "working_set": 58548224,
+     "threads": 9
+    },
+    {
+     "t": 32.61,
+     "cpu": 0.6875,
+     "private": 46370816,
+     "working_set": 58548224,
+     "threads": 9
+    },
+    {
+     "t": 33.66,
+     "cpu": 0.6875,
+     "private": 46370816,
+     "working_set": 58552320,
+     "threads": 9
+    },
+    {
+     "t": 34.72,
+     "cpu": 0.6875,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 35.77,
+     "cpu": 0.6875,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 36.82,
+     "cpu": 0.71875,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 37.87,
+     "cpu": 0.734375,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 38.92,
+     "cpu": 0.734375,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 39.97,
+     "cpu": 0.734375,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 41.02,
+     "cpu": 0.734375,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 42.09,
+     "cpu": 0.765625,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 43.14,
+     "cpu": 0.8125,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 44.19,
+     "cpu": 0.8125,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 45.24,
+     "cpu": 0.828125,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 46.29,
+     "cpu": 0.84375,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 47.35,
+     "cpu": 0.84375,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 48.4,
+     "cpu": 0.84375,
+     "private": 46370816,
+     "working_set": 58556416,
+     "threads": 9
+    },
+    {
+     "t": 49.45,
+     "cpu": 0.84375,
+     "private": 46370816,
+     "working_set": 58560512,
+     "threads": 9
+    },
+    {
+     "t": 50.5,
+     "cpu": 0.84375,
+     "private": 46370816,
+     "working_set": 58560512,
+     "threads": 9
+    },
+    {
+     "t": 51.55,
+     "cpu": 0.875,
+     "private": 46370816,
+     "working_set": 58560512,
+     "threads": 9
+    },
+    {
+     "t": 52.6,
+     "cpu": 0.875,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 53.66,
+     "cpu": 0.875,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 54.71,
+     "cpu": 0.890625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 55.76,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 56.81,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 57.86,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 58.91,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 59.96,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 61.01,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 62.07,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 63.13,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 64.18,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 65.23,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 66.28,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 67.34,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58503168,
+     "threads": 6
+    },
+    {
+     "t": 68.4,
+     "cpu": 0.90625,
+     "private": 46264320,
+     "working_set": 58507264,
+     "threads": 6
+    },
+    {
+     "t": 69.46,
+     "cpu": 0.9375,
+     "private": 46264320,
+     "working_set": 58507264,
+     "threads": 6
+    },
+    {
+     "t": 70.53,
+     "cpu": 0.9375,
+     "private": 46264320,
+     "working_set": 58507264,
+     "threads": 6
+    },
+    {
+     "t": 71.59,
+     "cpu": 0.9375,
+     "private": 46264320,
+     "working_set": 58507264,
+     "threads": 6
+    },
+    {
+     "t": 72.64,
+     "cpu": 0.953125,
+     "private": 46264320,
+     "working_set": 58507264,
+     "threads": 6
+    },
+    {
+     "t": 73.7,
+     "cpu": 0.96875,
+     "private": 46264320,
+     "working_set": 58507264,
+     "threads": 6
+    },
+    {
+     "t": 74.76,
+     "cpu": 0.96875,
+     "private": 46264320,
+     "working_set": 58507264,
+     "threads": 6
+    },
+    {
+     "t": 75.83,
+     "cpu": 1.015625,
+     "private": 46264320,
+     "working_set": 58507264,
+     "threads": 6
+    }
+   ]
+  },
+  {
+   "label": "new-0.4.0-no-pcie",
+   "pid": 38156,
+   "command": "python -B -X utf8 inferdeck.py --llamacpp-url http://127.0.0.1:8195 --no-ollama --no-pcie",
+   "cpu_seconds": 0.641,
+   "cpu_percent_of_one_core": 0.845,
+   "cpu_percent_normalized": 0.0528,
+   "private_mib_mean": 43.7,
+   "private_mib_max": 43.7,
+   "working_set_mib_mean": 56.0,
+   "working_set_mib_max": 56.0,
+   "threads": 9,
+   "output_bytes_per_second": 4938,
+   "samples": [
+    {
+     "t": 1.05,
+     "cpu": 0.328125,
+     "private": 45764608,
+     "working_set": 58662912,
+     "threads": 7
+    },
+    {
+     "t": 2.1,
+     "cpu": 0.328125,
+     "private": 45764608,
+     "working_set": 58662912,
+     "threads": 7
+    },
+    {
+     "t": 3.15,
+     "cpu": 0.328125,
+     "private": 45764608,
+     "working_set": 58667008,
+     "threads": 7
+    },
+    {
+     "t": 4.21,
+     "cpu": 0.328125,
+     "private": 45764608,
+     "working_set": 58667008,
+     "threads": 7
+    },
+    {
+     "t": 5.26,
+     "cpu": 0.34375,
+     "private": 45764608,
+     "working_set": 58667008,
+     "threads": 7
+    },
+    {
+     "t": 6.31,
+     "cpu": 0.34375,
+     "private": 45764608,
+     "working_set": 58667008,
+     "threads": 7
+    },
+    {
+     "t": 7.36,
+     "cpu": 0.34375,
+     "private": 45764608,
+     "working_set": 58667008,
+     "threads": 7
+    },
+    {
+     "t": 8.41,
+     "cpu": 0.34375,
+     "private": 45764608,
+     "working_set": 58667008,
+     "threads": 7
+    },
+    {
+     "t": 9.46,
+     "cpu": 0.34375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 10.51,
+     "cpu": 0.359375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 11.57,
+     "cpu": 0.359375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 12.62,
+     "cpu": 0.359375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 13.67,
+     "cpu": 0.359375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 14.72,
+     "cpu": 0.359375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 15.77,
+     "cpu": 0.359375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 16.83,
+     "cpu": 0.375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 17.88,
+     "cpu": 0.375,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 18.93,
+     "cpu": 0.390625,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 19.99,
+     "cpu": 0.390625,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 21.04,
+     "cpu": 0.390625,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 22.09,
+     "cpu": 0.390625,
+     "private": 45764608,
+     "working_set": 58671104,
+     "threads": 7
+    },
+    {
+     "t": 23.14,
+     "cpu": 0.40625,
+     "private": 45834240,
+     "working_set": 58716160,
+     "threads": 9
+    },
+    {
+     "t": 24.2,
+     "cpu": 0.4375,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 25.25,
+     "cpu": 0.4375,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 26.3,
+     "cpu": 0.4375,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 27.35,
+     "cpu": 0.453125,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 28.4,
+     "cpu": 0.453125,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 29.46,
+     "cpu": 0.453125,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 30.51,
+     "cpu": 0.453125,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 31.56,
+     "cpu": 0.453125,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 32.61,
+     "cpu": 0.46875,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 33.66,
+     "cpu": 0.46875,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 34.72,
+     "cpu": 0.46875,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 35.77,
+     "cpu": 0.5,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 36.82,
+     "cpu": 0.53125,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 37.87,
+     "cpu": 0.546875,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 38.92,
+     "cpu": 0.546875,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 39.97,
+     "cpu": 0.546875,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 41.02,
+     "cpu": 0.546875,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 42.09,
+     "cpu": 0.546875,
+     "private": 45834240,
+     "working_set": 58720256,
+     "threads": 9
+    },
+    {
+     "t": 43.14,
+     "cpu": 0.546875,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 44.19,
+     "cpu": 0.546875,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 45.24,
+     "cpu": 0.5625,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 46.29,
+     "cpu": 0.5625,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 47.35,
+     "cpu": 0.5625,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 48.4,
+     "cpu": 0.640625,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 49.45,
+     "cpu": 0.640625,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 50.5,
+     "cpu": 0.640625,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 51.55,
+     "cpu": 0.6875,
+     "private": 45834240,
+     "working_set": 58724352,
+     "threads": 9
+    },
+    {
+     "t": 52.6,
+     "cpu": 0.6875,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 53.66,
+     "cpu": 0.703125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 54.71,
+     "cpu": 0.703125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 55.76,
+     "cpu": 0.703125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 56.81,
+     "cpu": 0.71875,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 57.86,
+     "cpu": 0.71875,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 58.91,
+     "cpu": 0.75,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 59.96,
+     "cpu": 0.78125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 61.01,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 62.07,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 63.13,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 64.18,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 65.23,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 66.28,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 67.34,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 68.4,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 69.46,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 70.53,
+     "cpu": 0.828125,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 71.59,
+     "cpu": 0.84375,
+     "private": 45727744,
+     "working_set": 58667008,
+     "threads": 6
+    },
+    {
+     "t": 72.64,
+     "cpu": 0.84375,
+     "private": 45740032,
+     "working_set": 58679296,
+     "threads": 6
+    },
+    {
+     "t": 73.7,
+     "cpu": 0.890625,
+     "private": 45740032,
+     "working_set": 58679296,
+     "threads": 6
+    },
+    {
+     "t": 74.76,
+     "cpu": 0.921875,
+     "private": 45740032,
+     "working_set": 58679296,
+     "threads": 6
+    },
+    {
+     "t": 75.83,
+     "cpu": 0.96875,
+     "private": 45740032,
+     "working_set": 58679296,
+     "threads": 6
+    }
+   ]
+  },
+  {
+   "label": "user-console-0.3.1",
+   "pid": 7316,
+   "command": "(already running)",
+   "cpu_seconds": 0.375,
+   "cpu_percent_of_one_core": 0.495,
+   "cpu_percent_normalized": 0.0309,
+   "private_mib_mean": 40.9,
+   "private_mib_max": 45.3,
+   "working_set_mib_mean": 51.6,
+   "working_set_mib_max": 57.1,
+   "threads": 9,
+   "output_bytes_per_second": null,
+   "samples": [
+    {
+     "t": 1.05,
+     "cpu": 0.796875,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 2.1,
+     "cpu": 0.796875,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 3.15,
+     "cpu": 0.796875,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 4.21,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 5.26,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 6.31,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 7.36,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 8.41,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 9.46,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 10.51,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 11.57,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 12.62,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 13.67,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 14.72,
+     "cpu": 0.8125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 15.77,
+     "cpu": 0.828125,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 16.83,
+     "cpu": 0.890625,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 17.88,
+     "cpu": 0.890625,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 18.93,
+     "cpu": 0.921875,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 19.99,
+     "cpu": 0.9375,
+     "private": 47505408,
+     "working_set": 59908096,
+     "threads": 9
+    },
+    {
+     "t": 21.04,
+     "cpu": 0.9375,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 22.09,
+     "cpu": 0.9375,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 23.14,
+     "cpu": 0.953125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 24.2,
+     "cpu": 0.96875,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 25.25,
+     "cpu": 0.96875,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 26.3,
+     "cpu": 0.984375,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 27.35,
+     "cpu": 1.0,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 28.4,
+     "cpu": 1.0,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 29.46,
+     "cpu": 1.015625,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 30.51,
+     "cpu": 1.015625,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 31.56,
+     "cpu": 1.015625,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 32.61,
+     "cpu": 1.015625,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 33.66,
+     "cpu": 1.015625,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 34.72,
+     "cpu": 1.015625,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 35.77,
+     "cpu": 1.015625,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 36.82,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 37.87,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 38.92,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 39.97,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 41.02,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 42.09,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 43.14,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 44.19,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 45.24,
+     "cpu": 1.03125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 46.29,
+     "cpu": 1.046875,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 47.35,
+     "cpu": 1.046875,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 48.4,
+     "cpu": 1.046875,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 49.45,
+     "cpu": 1.046875,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 50.5,
+     "cpu": 1.046875,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 51.55,
+     "cpu": 1.078125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 52.6,
+     "cpu": 1.078125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 53.66,
+     "cpu": 1.078125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 54.71,
+     "cpu": 1.078125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 55.76,
+     "cpu": 1.09375,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 56.81,
+     "cpu": 1.09375,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 57.86,
+     "cpu": 1.109375,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 58.91,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 59.96,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 61.01,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 62.07,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 63.13,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 64.18,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 65.23,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 66.28,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 67.34,
+     "cpu": 1.125,
+     "private": 47443968,
+     "working_set": 59904000,
+     "threads": 7
+    },
+    {
+     "t": 68.4,
+     "cpu": 1.125,
+     "private": 47386624,
+     "working_set": 59912192,
+     "threads": 6
+    },
+    {
+     "t": 69.46,
+     "cpu": 1.171875,
+     "private": 77824,
+     "working_set": 32768,
+     "threads": null
+    },
+    {
+     "t": 70.53,
+     "cpu": 1.171875,
+     "private": 77824,
+     "working_set": 32768,
+     "threads": null
+    },
+    {
+     "t": 71.59,
+     "cpu": 1.171875,
+     "private": 77824,
+     "working_set": 32768,
+     "threads": null
+    },
+    {
+     "t": 72.64,
+     "cpu": 1.171875,
+     "private": 77824,
+     "working_set": 32768,
+     "threads": null
+    },
+    {
+     "t": 73.7,
+     "cpu": 1.171875,
+     "private": 77824,
+     "working_set": 32768,
+     "threads": null
+    },
+    {
+     "t": 74.76,
+     "cpu": 1.171875,
+     "private": 77824,
+     "working_set": 32768,
+     "threads": null
+    },
+    {
+     "t": 75.83,
+     "cpu": 1.171875,
+     "private": 77824,
+     "working_set": 32768,
+     "threads": null
+    }
+   ]
+  }
+ ]
+}

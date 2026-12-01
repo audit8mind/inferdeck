@@ -1,0 +1,25 @@
+InferDeck 0.4.0  18:34:11   DEMO  up 10:21              h history  e events  p pause  ? help  q quit
+── example-model  IQ3_XXS ─────────── llama.cpp 127.0.0.1:8194 · n_ctx 98'304 · pid 7348 · log on ──
+  PREFILL   task 5662  ·  request 33 s
+     █▀▀ █▀█  ▀▀█  decode       — tok/s                        last done 15.2
+     █▀█ █▀█  ▀▀█  prefill   68.3 tok/s  ████████████████████  request 62.1   last done 63.4
+     ▀▀▀ ▀▀▀▄ ▀▀▀  PREFILL tok/s · live
+ input   55'750 tok = 53'150 cached (95.3%) + 2'600 new   █████████░░░ 2'048/2'600  ~8.1 s left
+ context █████████░░░░░░░ 55'454 / 98'304 56.4%  free 42'850  at max output 58'526
+ process llama-server.exe  WS 13.9 GiB  private 11.2 GiB   GPU dedicated 5.8 GiB  shared 0.2 GiB
+── GPU 0 · GPU ────────────────────────────────── ── System ────────────────────────────────────────
+ util  ████████████████████  93%  SM 2760 MHz      CPU    ▂▃▂▂▂▂▂▂▂▂▂▃▂▂▂▂▂▂▂▃  25%
+ temp  64°C  peak 87°C 18:27:24  5.0 s ≥ 87°C      CPU    64°C  peak 82°C 18:26:36  18 W  peak 35 W
+ power 53/85 W  peak 56 W  clocks limited: power   RAM    ██████████░░ 26.6/31.3 GiB  avail 4.7
+ PCIe  RX 1.2 / TX 0.1 GB/s                        commit ██████░░░░░░ 39.1/79.3 GiB  free 40.2
+ VRAM  ██████████░░ 6.8/8.0 GiB  shared 0.2 GiB    InferDeck 0.01% CPU (all cores) · 22 MB private
+── recent requests ─────────────────────────────────────────────────────────────────────────────────
+ task       done   input cached    new  prefill  tok/s output   decode  tok/s context status
+ 5602   18:33:32  52'741  97.3%  1'450     23 s   63.4    410     27 s   15.2  53'150 done
+ 5542   18:32:40  50'882  94.9%  2'600     41 s   62.7    410     27 s   15.3  51'291 done
+ 5482   18:31:30  47'873  98.3%    828     15 s   55.2    410     27 s   15.4  48'282 done
+ 5380   18:30:42  46'986  99.1%    420    7.5 s (56.1)     60    3.9 s   15.5  47'045 done
+ 5240   18:30:29  46'307  96.9%  1'450     22 s   64.9    260     17 s   15.4  46'566 done
+ 5100   18:29:47  44'448  94.2%  2'600     40 s   64.2    410     26 s   15.7  44'857 done
+
+ GPU 0 peak 87°C at 18:27:24   offline: :8193, :8080, Ollama :11434

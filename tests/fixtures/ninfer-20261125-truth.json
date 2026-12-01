@@ -1,0 +1,62 @@
+[
+ {
+  "request": 38,
+  "start": 1.562,
+  "end": 4.972,
+  "prompt": 2474,
+  "cache": 2462,
+  "output": 88,
+  "prefill_rate": 37.1,
+  "decode_rate": 28.2
+ },
+ {
+  "request": 39,
+  "start": 5.454,
+  "end": 8.216,
+  "prompt": 2611,
+  "cache": 2561,
+  "output": 42,
+  "prefill_rate": 40.6,
+  "decode_rate": 26.8
+ },
+ {
+  "request": 40,
+  "start": 8.248,
+  "end": 45.04,
+  "prompt": 2780,
+  "cache": 2652,
+  "output": 1000,
+  "prefill_rate": 99.4,
+  "decode_rate": 28.1
+ },
+ {
+  "request": 41,
+  "start": 45.441,
+  "end": 80.465,
+  "prompt": 2811,
+  "cache": 2779,
+  "output": 1000,
+  "prefill_rate": 41.2,
+  "decode_rate": 29.2
+ },
+ {
+  "request": 42,
+  "start": 82.142,
+  "end": 127.726,
+  "prompt": 33120,
+  "cache": 0,
+  "output": 304,
+  "prefill_rate": 1000.0,
+  "decode_rate": 24.1
+ },
+ {
+  "request": 43,
+  "start": 127.758,
+  "end": 129.721,
+  "prompt": 33442,
+  "cache": 33423,
+  "output": 50,
+  "prefill_rate": 48.9,
+  "decode_rate": 31.1
+ }
+]
