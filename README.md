@@ -21,35 +21,46 @@ Keys: `q` quit · `p` pause the display · `h` recent requests on/off · `e` eve
 
 ## What the screen shows (120 × 30)
 
-![InferDeck 0.4.1 at 120 × 30: phase and token rates with LED digits, GPU and CPU temperature, input split, context, process memory, GPU, system and recent requests](evidence/frames/inferdeck-0.4.1-demo-decode-120x30.svg)
+![InferDeck 0.4.1 watching PolyStrata at 120 × 30: decoding at 44.6 tok/s, GPU and CPU temperature as LED digits, input split, context, process memory, GPU, system, and nine recent requests with cold and mixed prefills](evidence/frames/inferdeck-0.4.1-live-polystrata-120x30.svg)
+
+A live capture (`inferdeck --once --color --width 120 --height 30 --collect 165`): PolyStrata on a laptop with an
+8 GB GPU, serving a chat workload of two conversations. Requests 11 and 16 are their cold first turns; request 20
+is decoding. `inferdeck --demo` shows the same layout with synthetic data.
 
 <details>
-<summary>The same frame as text (history shortened)</summary>
+<summary>The same frame as text</summary>
 
 ```
-InferDeck 0.4.1  20:34:24   DEMO  up 10:42                                  h history  e events  p pause  ? help  q quit
-── example-model  IQ3_XXS ─────────────────────────────── llama.cpp 127.0.0.1:8194 · n_ctx 98'304 · pid 7348 · log on ──
-  DECODE    task 5662  ·  mixed prefill  ·  request 54 s  ·  first token after 42 s  ·  decoding 12 s
-       █ █▀▀  █▀▀  decode    15.5 tok/s                  ████████████  last done 15.2     █▀▀ ▀▀█ GPU°C    █▀█ ▀▀█ CPU°C
-       █ ▀▀█  ▀▀█  prefill      — tok/s  ███████████████               last done 63.4 M   █▀█ █▀▀ pk 87    █▀█ █▀▀ pk 82
-       ▀ ▀▀▀▄ ▀▀▀  DECODE tok/s · live   this request: decode 15.4  prefill 61.6          ▀▀▀ ▀▀▀  43 W    ▀▀▀ ▀▀▀  35 W
- input   55'750 tok = 53'150 cached (95.3%) + 2'600 new   output 190 / max 3'072 (2'882 left) · ~3:05 to limit
- context █████████████████░░░░░░░░░░░░░ 55'940 / 98'304 56.9%  free 42'364  at max output 58'822
- process llama-server.exe  WS 13.9 GiB  private 11.2 GiB (peak 11.2)   GPU dedicated 5.8 GiB  shared 0.2 GiB
-── GPU 0 · GPU ──────────────────────────────────────────── ── System ──────────────────────────────────────────────────
- util  ███████████▃▃▃▃▃▃▃▃▃▃▃▃▃  32%  SM 2760 MHz            CPU    ▂▂▃▃▃▂▂▂▂▂▂▂▂▃▂▂▂▃▃▂▂▂▂▂  18%
- temp  62°C  peak 87°C 20:27:16  5.0 s ≥ 87°C                CPU    82°C  peak 82°C 20:26:28  35 W  peak 35 W
- power 43/85 W  peak 56 W                                    RAM    ██████████░░ 26.4/31.3 GiB  avail 4.9  min 3.8
- PCIe  RX 5.7 / TX 0.7 GB/s  at the GPU · 5 s mean           commit ██████░░░░░░ 39.2/79.3 GiB  free 40.1  pk 39.2
- VRAM  ██████████░░ 6.8/8.0 GiB  shared 0.2 GiB              InferDeck 0.01% CPU (all cores) · 22 MB private
+InferDeck 0.4.1  20:51:38  up 2:45                                          h history  e events  p pause  ? help  q quit
+── inkling2-mini ─────────────────────────────────────────────── PolyStrata 127.0.0.1:8194 · n_ctx 139'264 · pid 2440 ──
+  DECODE    task 20  ·  mixed prefill  ·  request ~9.6 s  ·  first token after ~3.5 s  ·  decoding 6.0 s
+     █ █ █ █  █▀▀  decode    44.6 tok/s                         █████  last done 36.8     █▀▀ ▀▀█ GPU°C    ▀▀█ █▀█ CPU°C
+     ▀▀█ ▀▀█  █▀█  prefill      — tok/s                     ▅██        last done 201.5    █▀█ ▀▀█ pk 73      █ █▀█ pk 85
+       ▀   ▀▄ ▀▀▀  DECODE tok/s · live   this request: decode 44.4  prefill 799.4         ▀▀▀ ▀▀▀  62 W      ▀ ▀▀▀  27 W
+ input   15'893 tok = 13'057 cached (82.2%) + 2'836 new   output 250
+ context ███░░░░░░░░░░░░░░░░░░░░░░░░░░░ 16'143 / 139'264 11.6%  free 123'121
+ process strata-poly.exe  WS 8.3 GiB  private 9.0 GiB (peak 9.5)   GPU dedicated 6.7 GiB  shared 0.4 GiB
+ experts 1'399 cached on the GPU (4.4 GiB)  ·  last request 89.7% of expert uses from VRAM
+── GPU 0 · RTX 5060 Laptop GPU ──────────────────────────── ── System ──────────────────────────────────────────────────
+ util  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█████████  97%  SM 2407 MHz            CPU    ▁▁▁▂▁▁▁▂▁▁▂▂▁▁▁▃▄▃▄▄▄▄▄▄  41%
+ temp  63°C  peak 73°C 20:49:51  GPU limits 87/89            CPU    78°C  peak 85°C 20:49:40  27 W  peak 30 W
+ power 62/65 W  peak 86 W  clocks limited: power cap         RAM    ██████████░░ 26.5/31.3 GiB  avail 4.8  min 4.1
+ PCIe  RX 0.2 / TX 0.1 GB/s  at the GPU · 5 s mean           commit ███████░░░░░ 43.1/79.3 GiB  free 36.2  pk 43.9
+ VRAM  ████████████ 7.7/8.0 GiB  shared 0.4 GiB pk 0.6       InferDeck 0.10% CPU (all cores) · 47 MB private
 ── recent requests ───────────────────────────────────────── log/metrics = server-measured · slots = polled, ~ ±0.5 s ──
  task       done   input   cached    new  prefill  tok/s output   decode  tok/s context status     src
- 5602   20:33:24  52'741  97.3% M  1'450     23 s   63.4    410     27 s   15.2  53'150 done       log
- 5542   20:32:31  50'882  94.9% M  2'600     41 s   62.7    410     27 s   15.3  51'291 done       log
- 5482   20:31:22  47'873  98.3% M    828     15 s   55.2    410     27 s   15.4  48'282 done       log
- 5380   20:30:34  46'986  99.1% M    420    7.5 s (56.1)     60    3.9 s   15.5  47'045 done       log
- …
- GPU 0 peak 87°C at 20:27:16   offline: :8193, :8080, Ollama :11434
+ 19     20:50:55  13'058  79.4% M  2'696     13 s  201.5    207    5.6 s   36.8  13'265 done       metrics
+ 18     20:50:36  10'363  75.9% M  2'497    6.8 s  366.1    194    4.2 s   46.5  10'557 done       metrics
+ 17     20:50:25   7'867  66.5% M  2'636    3.2 s  826.9    500     14 s   36.7   8'367 limit      metrics
+ 16     20:50:08   5'232   0.0% C  5'232    5.0 s   1042    226    4.9 s   46.6   5'458 done       metrics
+ 15     20:49:58  16'739  83.1% M  2'829    3.6 s  779.8    280    6.4 s   43.9  17'019 done       metrics
+ 14     20:49:48  13'911  79.5% M  2'856    3.5 s  807.6    158    3.5 s   44.8  14'069 done       metrics
+ 13     20:49:41  11'056  70.7% M  3'239    3.8 s  856.9    337    7.3 s   45.9  11'393 done       metrics
+ 12     20:49:30   7'818  64.0% M  2'817    3.3 s  847.6    455    9.7 s   46.8   8'273 done       metrics
+ 11     20:49:17   5'002   0.0% C  5'002    8.7 s  575.7    500     11 s   44.8   5'502 limit      metrics
+── events ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ 20:48:53  Strata 127.0.0.1:8194 online
+ no warnings
 ```
 
 </details>
@@ -57,9 +68,9 @@ InferDeck 0.4.1  20:34:24   DEMO  up 10:42                                  h hi
 Top to bottom: model, engine and server · phase (PREFILL, DECODE, IDLE, BUSY = the server reports no
 phase, UNKNOWN = slot data incomplete) with elapsed times · the headline: live token rate, decode and
 prefill rows with graphs, and at the right the GPU and CPU temperature with session peak and watts ·
-input split into cached prefix and new tokens, output against the request's limit · context occupancy
-and what is left · server process memory · GPU and system · recent requests · events · warnings and
-offline servers on the last line. On smaller terminals the least important rows are dropped; nothing
+input split into cached prefix and new tokens, output against the request's limit where the engine
+reports one · context occupancy and what is left · server process memory, and for Strata the experts held
+on the GPU · GPU and system · recent requests · events · warnings and offline servers on the last line. On smaller terminals the least important rows are dropped; nothing
 wraps or scrolls. The temperature fields need 118 columns; below that the temperatures are in the GPU
 and System blocks only.
 

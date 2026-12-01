@@ -1,6 +1,7 @@
 """Turn one colour frame from `inferdeck --once --color` into an SVG picture (a terminal "screenshot").
 
     python ansi2svg.py FRAME.ans OUT.svg [TITLE]
+    python ansi2svg.py FRAME.ans OUT.txt          # the same frame as plain text
 
 An SVG scales to the width it is shown at, so a 120-column frame stays whole where a text block would be
 cut off. Every character sits on a fixed grid whatever font the viewer has; block and line characters are
@@ -140,11 +141,17 @@ def render(rows, title):
         '</svg>', ''])
 
 
+def plain(rows):
+    """The frame as `--once` prints it without --color: unlit LED segments (colour 235) are blank there."""
+    ghost = colour256(235)
+    return ''.join(''.join(' ' if fg == ghost else ch for ch, fg, *_ in cells).rstrip()+'\n' for cells in rows)
+
+
 def main(frame_path, out_path, title='InferDeck terminal frame'):
     with open(frame_path, encoding='utf-8') as handle:
         rows = parse(handle.read())
     with open(out_path, 'w', encoding='utf-8', newline='\n') as handle:
-        handle.write(render(rows, title))
+        handle.write(plain(rows) if out_path.lower().endswith('.txt') else render(rows, title))
     return 0
 
 
