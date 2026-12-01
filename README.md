@@ -21,8 +21,13 @@ Keys: `q` quit · `p` pause the display · `h` recent requests on/off · `e` eve
 
 ## What the screen shows (120 × 30)
 
+![InferDeck 0.4.1 at 120 × 30: phase and token rates with LED digits, GPU and CPU temperature, input split, context, process memory, GPU, system and recent requests](evidence/frames/inferdeck-0.4.1-demo-decode-120x30.svg)
+
+<details>
+<summary>The same frame as text (history shortened)</summary>
+
 ```
-InferDeck 0.4.1  18:34:12   DEMO  up 10:42                                  h history  e events  p pause  ? help  q quit
+InferDeck 0.4.1  20:34:24   DEMO  up 10:42                                  h history  e events  p pause  ? help  q quit
 ── example-model  IQ3_XXS ─────────────────────────────── llama.cpp 127.0.0.1:8194 · n_ctx 98'304 · pid 7348 · log on ──
   DECODE    task 5662  ·  mixed prefill  ·  request 54 s  ·  first token after 42 s  ·  decoding 12 s
        █ █▀▀  █▀▀  decode    15.5 tok/s                  ████████████  last done 15.2     █▀▀ ▀▀█ GPU°C    █▀█ ▀▀█ CPU°C
@@ -33,19 +38,21 @@ InferDeck 0.4.1  18:34:12   DEMO  up 10:42                                  h hi
  process llama-server.exe  WS 13.9 GiB  private 11.2 GiB (peak 11.2)   GPU dedicated 5.8 GiB  shared 0.2 GiB
 ── GPU 0 · GPU ──────────────────────────────────────────── ── System ──────────────────────────────────────────────────
  util  ███████████▃▃▃▃▃▃▃▃▃▃▃▃▃  32%  SM 2760 MHz            CPU    ▂▂▃▃▃▂▂▂▂▂▂▂▂▃▂▂▂▃▃▂▂▂▂▂  18%
- temp  62°C  peak 87°C 18:27:04  5.0 s ≥ 87°C                CPU    82°C  peak 82°C 18:26:16  35 W  peak 35 W
+ temp  62°C  peak 87°C 20:27:16  5.0 s ≥ 87°C                CPU    82°C  peak 82°C 20:26:28  35 W  peak 35 W
  power 43/85 W  peak 56 W                                    RAM    ██████████░░ 26.4/31.3 GiB  avail 4.9  min 3.8
  PCIe  RX 5.7 / TX 0.7 GB/s  at the GPU · 5 s mean           commit ██████░░░░░░ 39.2/79.3 GiB  free 40.1  pk 39.2
  VRAM  ██████████░░ 6.8/8.0 GiB  shared 0.2 GiB              InferDeck 0.01% CPU (all cores) · 22 MB private
 ── recent requests ───────────────────────────────────────── log/metrics = server-measured · slots = polled, ~ ±0.5 s ──
  task       done   input   cached    new  prefill  tok/s output   decode  tok/s context status     src
- 5602   18:33:12  52'741  97.3% M  1'450     23 s   63.4    410     27 s   15.2  53'150 done       log
- 5542   18:32:20  50'882  94.9% M  2'600     41 s   62.7    410     27 s   15.3  51'291 done       log
- 5482   18:31:10  47'873  98.3% M    828     15 s   55.2    410     27 s   15.4  48'282 done       log
- 5380   18:30:22  46'986  99.1% M    420    7.5 s (56.1)     60    3.9 s   15.5  47'045 done       log
+ 5602   20:33:24  52'741  97.3% M  1'450     23 s   63.4    410     27 s   15.2  53'150 done       log
+ 5542   20:32:31  50'882  94.9% M  2'600     41 s   62.7    410     27 s   15.3  51'291 done       log
+ 5482   20:31:22  47'873  98.3% M    828     15 s   55.2    410     27 s   15.4  48'282 done       log
+ 5380   20:30:34  46'986  99.1% M    420    7.5 s (56.1)     60    3.9 s   15.5  47'045 done       log
  …
- GPU 0 peak 87°C at 18:27:04   offline: :8193, :8080, Ollama :11434
+ GPU 0 peak 87°C at 20:27:16   offline: :8193, :8080, Ollama :11434
 ```
+
+</details>
 
 Top to bottom: model, engine and server · phase (PREFILL, DECODE, IDLE, BUSY = the server reports no
 phase, UNKNOWN = slot data incomplete) with elapsed times · the headline: live token rate, decode and
