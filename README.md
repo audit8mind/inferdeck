@@ -24,9 +24,9 @@ Keys: `q` quit · `p` pause the display · `h` recent requests on/off · `e` eve
 ```
 InferDeck 0.4.1  18:34:12   DEMO  up 10:42                                  h history  e events  p pause  ? help  q quit
 ── example-model  IQ3_XXS ─────────────────────────────── llama.cpp 127.0.0.1:8194 · n_ctx 98'304 · pid 7348 · log on ──
-  DECODE    task 5662  ·  request 54 s  ·  first token after 42 s  ·  decoding 12 s
-       █ █▀▀  █▀▀  decode    15.5 tok/s                    ████████████  last done 15.2   █▀▀ ▀▀█ GPU°C    █▀█ ▀▀█ CPU°C
-       █ ▀▀█  ▀▀█  prefill      — tok/s  █████████████████               last done 63.4   █▀█ █▀▀ pk 87    █▀█ █▀▀ pk 82
+  DECODE    task 5662  ·  mixed prefill  ·  request 54 s  ·  first token after 42 s  ·  decoding 12 s
+       █ █▀▀  █▀▀  decode    15.5 tok/s                  ████████████  last done 15.2     █▀▀ ▀▀█ GPU°C    █▀█ ▀▀█ CPU°C
+       █ ▀▀█  ▀▀█  prefill      — tok/s  ███████████████               last done 63.4 M   █▀█ █▀▀ pk 87    █▀█ █▀▀ pk 82
        ▀ ▀▀▀▄ ▀▀▀  DECODE tok/s · live   this request: decode 15.4  prefill 61.6          ▀▀▀ ▀▀▀  43 W    ▀▀▀ ▀▀▀  35 W
  input   55'750 tok = 53'150 cached (95.3%) + 2'600 new   output 190 / max 3'072 (2'882 left) · ~3:05 to limit
  context █████████████████░░░░░░░░░░░░░ 55'940 / 98'304 56.9%  free 42'364  at max output 58'822
@@ -38,9 +38,11 @@ InferDeck 0.4.1  18:34:12   DEMO  up 10:42                                  h hi
  PCIe  RX 5.7 / TX 0.7 GB/s  at the GPU · 5 s mean           commit ██████░░░░░░ 39.2/79.3 GiB  free 40.1  pk 39.2
  VRAM  ██████████░░ 6.8/8.0 GiB  shared 0.2 GiB              InferDeck 0.01% CPU (all cores) · 22 MB private
 ── recent requests ───────────────────────────────────────── log/metrics = server-measured · slots = polled, ~ ±0.5 s ──
- task       done   input cached    new  prefill  tok/s output   decode  tok/s context status     src
- 5602   18:25:52  52'741  97.3%  1'450     23 s   63.4    410     27 s   15.2  53'150 done       log
- 5380   18:23:01  46'986  99.1%    420    7.5 s (56.1)     60    3.9 s   15.5  47'045 done       log
+ task       done   input   cached    new  prefill  tok/s output   decode  tok/s context status     src
+ 5602   18:33:12  52'741  97.3% M  1'450     23 s   63.4    410     27 s   15.2  53'150 done       log
+ 5542   18:32:20  50'882  94.9% M  2'600     41 s   62.7    410     27 s   15.3  51'291 done       log
+ 5482   18:31:10  47'873  98.3% M    828     15 s   55.2    410     27 s   15.4  48'282 done       log
+ 5380   18:30:22  46'986  99.1% M    420    7.5 s (56.1)     60    3.9 s   15.5  47'045 done       log
  …
  GPU 0 peak 87°C at 18:27:04   offline: :8193, :8080, Ollama :11434
 ```
