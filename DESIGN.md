@@ -354,3 +354,72 @@ discovery behind the Python process, an engine restart). Checked live against NI
 263 000-token prefill (engine named, progress and rate shown), with no server running, and against an
 idle PolyStrata server found without its URL. Not verified: the interactive mode in a visible terminal
 window, a PolyStrata request while InferDeck watched, and Strata 0.1.58 (Gyro).
+
+## 11. 0.4.1: request state across readings, current errors
+
+### What was wrong
+
+Seen live with 0.4.0 on 2026-11-26 (screen capture, PolyStrata on :8194 after the port went offline and
+came back): `127.0.0.1:8194: KeyError: 'total'` in red in the events panel, without a time, while the
+history below went on filling.
+
+- The Strata reading of `SlotAdapter` keeps `total` and `elapsed` per request, the counter reading used
+  for NInfer keeps `signature` and `base`. A Strata poll without the `live` block went to the counter
+  reading: the first poll after a reconnect (the fetch still took the server for llama.cpp, so `/metrics`
+  was not read) and any poll whose `/metrics` failed or timed out. When that poll found the slot busy,
+  its record had no `total`, and the next poll with `/metrics` raised `KeyError: 'total'` on every poll
+  until the slot went idle. The opposite order raised `KeyError: 'signature'`. Reproduced with the 0.4.0
+  code; the regression tests fail on it.
+- The error was caught in the polling thread and stored per source, but never removed; it had no time,
+  so a failure from long ago looked current. With two events per row it was also cut at half width.
+- `_reset` on reconnect started InferDeck's own request numbers at 1 again while the history was kept,
+  and read the Strata request list from scratch: a repeated number could merge or drop history rows,
+  and the last ten finished Strata requests could be added a second time.
+
+### Changes
+
+- Every request record has the fields of both readings and says which one last updated it. A busy slot
+  that is read the other way without going idle keeps its number; the other reading takes it over from
+  that poll on (counters from the current sample, `total` from the `live` block).
+- A Strata poll without `live` no longer uses the counter reading: the slot shows busy without phase
+  and progress, keeps its number, and gets a new one only after it was idle or when its prompt size
+  changes between two such polls, as before for a Strata without JSON `/metrics`.
+- When the engine named for the port changes, the per-slot records are dropped; the count goes on.
+- The request count and the ids of Strata requests already in the history survive a reconnect.
+- Failures of a polling thread or machine task are kept as a run (text, first and last time, count).
+  While it lasts it has a full-width red row with the time of the last failure, and the footer names
+  it. The first good poll ends the run and leaves one event row (`…, 2× in 2.0 s, working again`). A
+  different error of the same source ends the earlier run first. Devices that could not be opened at
+  start stay as before (`errors`, fixed for the session).
+
+### Cold, mixed and warm prefill
+
+A prefill that reads the whole prompt and one that adds a few hundred tokens to a cached prefix of
+100 000 do not run at comparable rates, and the history mixed them. Each request now has a kind from the
+split InferDeck already had (llama.cpp `n_prompt_tokens_cache` from the start of the prefill, NInfer
+`/slots`, Strata `reused`): `C` nothing cached, `M` cached prefix plus new tokens, `W` everything cached,
+`?` when the split is missing or cached + new is not the input (a length derived from the log's context
+end is not used as that check). A running prefill is `C` or `M` from its first processed batch; `W` needs
+the stated length, so llama.cpp without a log shows `?` until the first batch ends.
+
+The LED digits turn blue for a long, nearly cold prefill: at least 16 384 new tokens (stated, or already
+processed) and at least 98 % of the input new. The share and not `C` alone, because a chat template or
+system prompt can stay cached: in the NInfer capture the last request read 65 601 new tokens behind 287
+cached ones (0.4 %), `M` by the letter and as expensive as a cold one. Checked on the fixtures: the
+33 120-token NInfer request is `C` and blue, the 5 603-token PolyStrata request `C` and yellow, all other
+recorded requests `M`.
+
+### Not in 0.4.1
+
+- llama.cpp numbers requests itself; after a llama.cpp restart its numbers start again, and a number
+  already in the kept history can still collide. When llama.cpp and an engine without task ids follow
+  each other on one port, their numbers can also meet.
+- During a `/metrics` failure a Strata request that ends and is followed by one of the same prompt size
+  between two polls is not told apart; the elapsed time that separates them in `live` is not available.
+
+### Validation
+
+`python -X utf8 -m unittest test_inferdeck`: **103 tests, OK** (93 earlier, unchanged, plus 6 in
+`RequestStateAcrossReadings` and 4 in `PrefillKinds`). The six fail against the 0.4.0 code; the reconnect test fails there with
+`KeyError: 'total'`. Not verified: a reconnect or `/metrics` failure of a live PolyStrata server while
+0.4.1 watched it, and the interactive mode in a visible terminal window.

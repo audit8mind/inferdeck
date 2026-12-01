@@ -1,4 +1,4 @@
-# InferDeck 0.4.0
+# InferDeck 0.4.1
 
 A compact terminal monitor for local LLM inference on Windows: what the inference server is doing
 right now, how much of each prompt comes from the cache, how fast prefill and decode run, how full the
@@ -22,7 +22,7 @@ Keys: `q` quit · `p` pause the display · `h` recent requests on/off · `e` eve
 ## What the screen shows (120 × 30)
 
 ```
-InferDeck 0.4.0  18:34:12   DEMO  up 10:42                                  h history  e events  p pause  ? help  q quit
+InferDeck 0.4.1  18:34:12   DEMO  up 10:42                                  h history  e events  p pause  ? help  q quit
 ── example-model  IQ3_XXS ─────────────────────────────── llama.cpp 127.0.0.1:8194 · n_ctx 98'304 · pid 7348 · log on ──
   DECODE    task 5662  ·  request 54 s  ·  first token after 42 s  ·  decoding 12 s
        █ █▀▀  █▀▀  decode    15.5 tok/s                    ████████████  last done 15.2   █▀▀ ▀▀█ GPU°C    █▀█ ▀▀█ CPU°C
@@ -64,7 +64,7 @@ as idle or zero.
 | --- | --- | --- | --- |
 | llama.cpp | `build_info` in `/props` | `/slots`: phase, cached, new, output | exact from `/metrics` counter deltas or the server log |
 | NInfer | header `X-NInfer-Version` on every reply | `/slots` for input and cached prefix, `/stats` for phase and progress | polled (`~`); request numbers are InferDeck's own count |
-| Strata, PolyStrata | `service: strata` in `/health` (older: `build_info`) | JSON `/metrics`: phase, progress, cached prefix, output; experts on the GPU | exact from `/metrics` (`requests`): prompt and decode time, expert share from VRAM, drafts |
+| Strata, PolyStrata | `service: strata` in `/health` (older: `build_info`) | JSON `/metrics`: phase, progress, cached prefix, output; experts on the GPU. A poll without it (first poll after a reconnect, `/metrics` failed) shows the slot busy without progress and keeps the request number | exact from `/metrics` (`requests`): prompt and decode time, expert share from VRAM, drafts |
 | other servers with a bare `/slots` | `build_info` | busy or idle, prompt size | start and end as polled |
 
 Verified against llama.cpp b12588 and b12651, NInfer 2026-11-25.3 and PolyStrata v0.2.20-poly.5
@@ -76,10 +76,11 @@ the engine child (`strata-poly.exe`), which holds the model's memory, not the Py
 | Field | Source and meaning |
 | --- | --- |
 | `input` | llama.cpp: `n_prompt_tokens_cache` + `n_prompt_tokens_processed` once prefill is done. During prefill llama.cpp does not expose the request length. With the server log the line shows it: exactly where the log has `task.n_tokens` (up to b12588), and as `≈ N` where the log only has progress fractions (b12651), once those pin the length to 3 %; before that the logged fraction is shown as a bar. Without a log the line reads `≥ N so far`. NInfer states the request length and the cached prefix in `/slots` from the start. |
+| prefill kind | `C` cold: nothing taken from the cache. `M` mixed: a cached prefix plus new tokens. `W` warm: the whole prompt from the cache. `?`: the cache split is not reported, or cached and new do not add up to the input. Shown in the history beside `cached`, after `last done` for the prefill rate, on the `last` line and on the status line of a running request. Cold describes the prompt, not the server: a server running for hours reads an unseen prompt cold. Cold and mixed prefill rates are not comparable. llama.cpp and Strata recompute at least one token, so `W` is rare there; a running prefill counts as warm only when the engine or the log states its length. |
 | `output` | llama.cpp: `next_token.n_decoded` against `n_predict`, with `~time to limit` when there is room. NInfer: the server-wide decode counter since the request began, so only while one request runs; NInfer does not count control tokens there. |
 | `context` | llama.cpp: `n_prompt_tokens`, the slot's token count (prompt **and** output); it is not added to the output again. NInfer: prompt plus the output counted so far; idle, the retained session. |
 | `decode` / `prefill` live | Rate of the token counters over the last ~4–5 s of *counter changes*. Prompt batches read as their real rate, not as alternating 0 and 512 tok/s. A stall pulls the rate down instead of freezing it. |
-| LED digits | The live rate of the current phase: green decode, yellow prefill, grey = last request while idle. |
+| LED digits | The live rate of the current phase: green decode, yellow prefill, grey = last request while idle. Blue: a long, cold prefill (at least 16,384 new tokens and at least 98 % of the input new), the expensive case whose rate is not comparable with a cached one. The caption names the kind (`COLD PREFILL`, `MIXED PREFILL`, `WARM PREFILL`). |
 | LED temperatures | GPU (NVML) and CPU temperature as read this second, large; below them the session peak (`pk`) and the power in watts. Green below the warning level, yellow from it, red from the alarm level. From 100 °C a narrow leading 1 lights up. |
 | CPU temperature | An ACPI thermal zone from Windows' performance counters, no driver needed. Windows does not say what a zone measures. On the development laptop the single zone followed a CPU-only load step from 43 to 100 °C within 12 s while the GPU idled, and fell back within seconds (see DESIGN.md §10). With several zones none is shown until `--cpu-temp-zone` names one. |
 | CPU power | Windows' `Energy Meter` counter for the CPU, in watts. |
@@ -112,6 +113,12 @@ the engine child (`strata-poly.exe`), which holds the model's memory, not the Py
 | screen | 4 FPS (`--fps`) | only changed lines are written |
 
 Offline servers are retried every 3 s (Ollama 5 s) without a second connect attempt.
+
+A poll or sampling task that raises does not stop InferDeck. While it keeps failing, the events panel
+shows it in red on a row of its own with the time of the last failure and, after the first, how often
+and since when; the footer names it (`! 1 failing: …`). The first good poll removes it and leaves one
+event row (`…, working again`). InferDeck's own request numbers (NInfer, Strata) continue across
+reconnects, so rows already in the history are neither merged with nor repeated by later requests.
 
 With `--pi-agent-dir`, the context line shows the configured default model's Pi window and
 compaction threshold from 120 columns on. The reserve uses the model override, then the global
@@ -152,8 +159,9 @@ python -m unittest -v test_inferdeck
 ```
 
 Tests cover fake llama.cpp/NInfer/Ollama servers on free localhost ports, replays of read-only
-captures of llama.cpp b12588, llama.cpp b12651 and NInfer 2026-11-25.3 (`tests/fixtures`), layout
-checks at 100×25, 120×30, 160×40 and small sizes, and Windows API checks (skipped elsewhere).
+captures of llama.cpp b12588, llama.cpp b12651, NInfer 2026-11-25.3 and PolyStrata v0.2.20-poly.5
+(`tests/fixtures`), request numbering across reconnects, engine changes and `/metrics` failures,
+layout checks at 100×25, 120×30, 160×40 and small sizes, and Windows API checks (skipped elsewhere).
 
 ## License
 

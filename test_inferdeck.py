@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 import inferdeck as top
@@ -1326,6 +1327,209 @@ class PolyStrata(unittest.TestCase):
                                 slots_received=3.0, strata=strata_metrics(strata_live()),
                                 props=(200, dict(model_alias='inkling2-mini'), None), health_info=dict(service='strata')))
         self.assertIn('PolyStrata 127.0.0.1:8196', plain(top.render(monitor.snapshot(3.0), 120, 30)))
+
+
+class RequestStateAcrossReadings(unittest.TestCase):
+    """0.4.1: `KeyError: 'total'` seen live on PolyStrata after a reconnect. A busy slot read once without the
+    Strata `live` block (first poll after a reconnect, /metrics failed) left a record without `total`, and
+    the next poll with /metrics raised in the polling thread; the error then stayed on screen for good."""
+
+    BUSY = dict(id=0, task=None, n_ctx=139264, processing=True, occupancy=48608, cached=None,
+                processed=None, decoded=None, remain=None, n_predict=None)
+
+    def busy(self):
+        return [dict(self.BUSY)]
+
+    def live(self, state='generating', generated=10, elapsed=5.0):
+        return dict(live=strata_live(state, 48608, 48566, read=20000, generated=generated, elapsed=elapsed))
+
+    def test_the_original_failure_a_poll_without_metrics_then_one_with_metrics(self):
+        for engine in ('Strata', None):          # None: the call as 0.4.0 made it, without the engine
+            adapter = top.SlotAdapter()
+            first = adapter.apply(self.busy(), None, engine)[0]
+            second = adapter.apply(self.busy(), self.live(), engine)[0]      # 0.4.0: KeyError: 'total'
+            self.assertEqual((first['task'], second['task']), (1, 1), engine)
+            self.assertEqual((second['phase'], second['decoded']), ('decode', 10))
+
+    def test_a_metrics_failure_inside_a_request_keeps_its_id(self):
+        adapter = top.SlotAdapter()
+        tasks = [adapter.apply(self.busy(), self.live(elapsed=1.0), 'Strata')[0]['task'],
+                 adapter.apply(self.busy(), None, 'Strata')[0]['task'],      # 0.4.0 here: KeyError: 'signature'
+                 adapter.apply(self.busy(), None, None)[0]['task'],
+                 adapter.apply(self.busy(), self.live(generated=40, elapsed=3.0), 'Strata')[0]['task']]
+        self.assertEqual(tasks, [1, 1, 1, 1])
+        held = adapter.apply(self.busy(), None, 'Strata')[0]
+        self.assertEqual((held['phase'], held['processed'], held['decoded'], held['input']), ('busy', None, None, 48608))
+
+    def test_a_new_request_during_a_metrics_failure_is_still_told_apart(self):
+        adapter = top.SlotAdapter()
+        adapter.apply(self.busy(), self.live(), 'Strata')
+        idle = dict(self.BUSY, processing=False)
+        adapter.apply([idle], None, 'Strata')
+        self.assertEqual(adapter.apply(self.busy(), None, 'Strata')[0]['task'], 2)
+        self.assertEqual(adapter.apply(self.busy(), self.live(), 'Strata')[0]['task'], 2)
+
+    def test_another_engine_on_the_port_does_not_inherit_slot_records(self):
+        adapter = top.SlotAdapter()
+        values = dict(self.BUSY, cached=100)
+        self.assertEqual(adapter.apply([dict(values)], dict(counters={}, scheduler={}), 'NInfer')[0]['task'], 1)
+        self.assertEqual(adapter.apply(self.busy(), self.live(), 'Strata')[0]['task'], 2)
+
+    def raw(self, now, live=None, processing=True, strata=True, requests=()):
+        slot = dict(id=0, n_ctx=139264, is_processing=processing, n_prompt_tokens=48608)
+        raw = dict(slots=(200, [slot], None), slots_received=now)
+        if strata:
+            raw['strata'] = strata_metrics(live or strata_live(), requests)
+        return raw
+
+    def online(self, source, now, raw):
+        """A poll as the first one after (re)connecting sends it: /props and /health name the service."""
+        raw.update(props=(200, dict(model_alias='inkling2-mini', default_generation_settings=dict(n_ctx=139264)), None),
+                   health_info=dict(status='ok', service='strata'))
+        source.ingest(now, raw)
+
+    def test_a_reconnect_while_busy_polls_on_without_error_and_keeps_numbers_and_history(self):
+        events = []
+        source = top.LlamaCppSource('http://127.0.0.1:8194', 0.5, None, lambda now, level, text: events.append(text))
+        record = dict(id='9f2c', time=1795699990.0, duration_s=5.0, finish='stop', prompt_tokens=7000, prompt_total=7000,
+                      prompt_read=1000, reused=6000, output_tokens=50, prompt_ms=500.0, decode_ms=1000.0, decode_tok_s=50.0)
+        self.online(source, 0.0, self.raw(0.0, requests=[record]))
+        self.assertEqual([row['task'] for row in source.history], [1])
+        source.ingest(1.0, dict(slots=(None, None, 'refused')))                 # the server restarts
+        self.assertEqual(source.state, 'offline')
+        # first poll back: the fetch still took it for llama.cpp, so /metrics was not read; a request runs already
+        self.online(source, 2.0, self.raw(2.0, strata=False))
+        self.assertEqual(source.engine, 'Strata')
+        busy = dict(state='generating', prompt_tokens=48608, reused=48566)
+        source.ingest(2.5, self.raw(2.5, strata_live(generated=10, elapsed=5.0, **busy), requests=[record]))
+        source.ingest(3.0, self.raw(3.0, strata_live(generated=30, elapsed=5.5, **busy), requests=[record]))
+        slot = source.view(3.0)['slots'][0]
+        self.assertEqual((slot['task'], slot['phase'], slot['decoded']), (2, 'decode', 30))   # not 1 again
+        done = dict(record, id='77ab', prompt_tokens=48608, prompt_total=48608, prompt_read=42, reused=48566, output_tokens=40)
+        source.ingest(4.0, self.raw(4.0, processing=False, requests=[done, record]))
+        self.assertEqual([(row['task'], row['input']) for row in source.history], [(2, 48608), (1, 7000)])
+        self.assertEqual(events, ['Strata 127.0.0.1:8194 online', 'Strata 127.0.0.1:8194 offline (refused)',
+                                  'Strata 127.0.0.1:8194 back online'])
+
+    def test_a_failing_poll_is_shown_with_its_time_and_leaves_the_screen_once_it_works_again(self):
+        monitor = top.Monitor(top.parse_options(['--no-gpu', '--no-ollama', '--llamacpp-url', 'http://127.0.0.1:1']))
+        monitor.sources = []
+        calls = []
+
+        class Flaky:
+            label, interval = '127.0.0.1:8194', 0.0
+            client = types.SimpleNamespace(close=lambda: None)
+
+            def fetch(self, now):
+                return {}
+
+            def ingest(self, now, raw):
+                calls.append(now)
+                if len(calls) <= 2:
+                    raise KeyError('total')
+                monitor.stop.set()
+
+            def next_poll(self, now):
+                return now
+
+        source = Flaky()
+        # two failing polls, inspected before the third one
+        monitor.fault(10.0, source.label, KeyError('total'))
+        monitor.fault(12.0, source.label, KeyError('total'))
+        snap = monitor.snapshot(12.0)
+        self.assertEqual({k: (v['count'], v['first'], v['last']) for k, v in snap['faults'].items()},
+                         {'127.0.0.1:8194': (2, 10.0, 12.0)})
+        lines = plain(top.render(snap, 120, 30)).split('\n')
+        wall = lambda at: top.clock(at+snap['wall_offset'])
+        self.assertTrue(any(f"{wall(12.0)}  127.0.0.1:8194: KeyError: 'total' (2× since {wall(10.0)})" in line for line in lines))
+        self.assertIn("! 1 failing: 127.0.0.1:8194", lines[-1])
+        monitor.recovered(13.0, source.label)
+        snap = monitor.snapshot(13.0)
+        self.assertEqual(snap['faults'], {})
+        self.assertEqual(monitor.events[0][1:], ('warn', "127.0.0.1:8194: KeyError: 'total' (2× in 2.0 s), working again"))
+        self.assertNotIn('failing', plain(top.render(snap, 120, 30)).split('\n')[-1])
+        # the polling thread itself: errors are recorded as faults and cleared by the next good poll
+        calls.clear()
+        monitor.stop.clear()
+        monitor._source_loop(source)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(monitor.faults, {})
+        self.assertEqual(monitor.events[0][1], 'warn')
+        self.assertRegex(monitor.events[0][2], r"^127\.0\.0\.1:8194: KeyError: 'total' \(2× in .+\), working again$")
+        self.assertEqual(monitor.errors, {})                                   # not a permanent device error any more
+
+
+class PrefillKinds(unittest.TestCase):
+    """Cold (nothing cached), mixed, warm (everything cached) or unknown; a long cold prefill has blue digits."""
+
+    def test_the_kind_follows_the_cache_split_and_is_unknown_when_it_does_not_add_up(self):
+        kind = top.prefill_kind
+        self.assertEqual([kind(0, 238132), kind(107070, 7933), kind(5000, 0), kind(None, 10), kind(10, None)],
+                         ['C', 'M', 'W', '?', '?'])
+        self.assertEqual((kind(0, 0), kind(-1, 5), kind(100, 20, 120), kind(100, 20, 130), kind(100, None, 130)),
+                         ('?', '?', 'M', '?', 'M'))
+        row = dict(input=33120, cached=0, new=33120)
+        self.assertEqual(top.row_prefill_kind(row), 'C')
+        self.assertEqual(top.row_prefill_kind(dict(row, input=40000)), '?')                  # does not add up
+        self.assertEqual(top.row_prefill_kind(dict(row, input=40000, input_derived=40000)), 'C')   # not a check
+
+    def test_a_running_prefill_is_cold_or_mixed_from_its_first_new_tokens_and_warm_only_when_stated(self):
+        slot = dict(cached=0, processed=0, new_total=None, input=None, input_basis=None, input_approx=False)
+        self.assertEqual(top.slot_prefill_kind(slot), '?')                   # llama.cpp without a log, no batch yet
+        self.assertEqual(top.slot_prefill_kind(dict(slot, processed=512)), 'C')
+        self.assertEqual(top.slot_prefill_kind(dict(slot, cached=9000, processed=512)), 'M')
+        stated = dict(slot, cached=9000, input=9000, input_basis='engine', new_total=0)
+        self.assertEqual(top.slot_prefill_kind(stated), 'W')
+        self.assertEqual(top.slot_prefill_kind(dict(stated, input_approx=True)), '?')        # ≈ length: no W from it
+
+    def test_the_recorded_cold_ninfer_prefill_is_blue_and_its_history_rows_carry_the_letters(self):
+        case = RecordedNInfer()
+        case.setUpClass()
+        truth = case.truth[42]                                               # 33 120 tokens, nothing cached
+        source = top.LlamaCppSource('http://127.0.0.1:8195', 1.0, None, lambda *args: None)
+        at = None
+        for record in case.records:
+            feed_ninfer(source, record)
+            at = record['t']
+            if record['t'] > truth['start']+20:
+                break
+        frame = top.render(snapshot_with(source, at), 120, 30)
+        text = plain(frame)
+        self.assertIn('COLD PREFILL tok/s · live', text)
+        self.assertIn('task 6  ·  cold prefill  ·  request', text)
+        legend = next(line for line in frame if 'COLD PREFILL' in line)
+        self.assertIn(top.COLD_BLUE+top.BOLD+'COLD PREFILL', legend)
+        self.assertTrue(any(top.COLD_BLUE in line and '█' in top.ANSI.sub('', line) for line in frame[:6]))
+        for record in case.records[case.records.index(record)+1:]:
+            feed_ninfer(source, record)
+            at = record['t']
+        frame = top.render(snapshot_with(source, at), 120, 30)
+        lines = plain(frame).split('\n')
+        rows = {line.split()[0]: line for line in lines if line[:7].strip().isdigit()}
+        self.assertIn('0.0% C', rows['6'])
+        self.assertIn('99.9% M', rows['7'])
+        self.assertIn('last done 973.9 C', plain(frame))                    # the last sized prefill was the cold one
+        # the capture ends in task 8: 65 601 new tokens behind 287 cached ones (0.4 %): mixed, but blue
+        self.assertIn("input   65'888 tok = 287 cached (0.4%) + 65'601 new", plain(frame))
+        legend = next(line for line in frame if 'MIXED PREFILL' in line)
+        self.assertIn(top.COLD_BLUE+top.BOLD+'MIXED PREFILL', legend)
+
+    def test_a_short_cold_or_a_mixed_prefill_keeps_yellow_digits(self):
+        source = top.LlamaCppSource('http://127.0.0.1:8196', 0.5, None, lambda *args: None)
+        case = PolyStrata()
+        case.ingest(source, 0.0, strata_live())
+        for name, reused in (('COLD', 0), ('MIXED', 90000)):
+            case.ingest(source, 1.0, strata_live('reading', 100000, reused, read=reused+2000, elapsed=1.0))
+            frame = top.render(snapshot_with(source, 1.0), 120, 30)
+            legend = next(line for line in frame if f'{name} PREFILL' in line)
+            if name == 'COLD':
+                self.assertIn(top.COLD_BLUE, legend)                         # 100 000 new: long and cold
+            else:
+                self.assertIn(top.YELLOW+top.BOLD+'MIXED PREFILL', legend)
+            case.ingest(source, 2.0, strata_live())
+        case.ingest(source, 3.0, strata_live('reading', 3000, 0, read=1000, elapsed=1.0))
+        legend = next(line for line in top.render(snapshot_with(source, 3.0), 120, 30) if 'COLD PREFILL' in line)
+        self.assertIn(top.YELLOW+top.BOLD+'COLD PREFILL', legend)          # 3 000 new: cold but short
 
 
 class NewerLlamaCpp(unittest.TestCase):

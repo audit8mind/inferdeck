@@ -26,7 +26,7 @@ import time
 import urllib.parse
 from ctypes import byref, c_double, c_int, c_longlong, c_size_t, c_uint, c_ulong, c_ulonglong, c_ushort, c_void_p, c_wchar_p, sizeof
 
-VERSION = '0.4.0'
+VERSION = '0.4.1'
 WINDOWS = sys.platform == 'win32'
 if WINDOWS:
     from ctypes import wintypes
@@ -513,17 +513,39 @@ class SlotAdapter:
     GET /stats (computed_prefill_tokens, committed_decode_tokens), which belong to one request only
     while a single request runs; the scheduler block there names the phase. With several requests
     running the progress of one slot is not reported, and the slot shows as busy without numbers.
+
+    Every request record holds the fields of both readings (`kind` says which one last updated it), so a
+    poll read the other way never fails on a missing field. A busy slot that changes reading without
+    going idle keeps its request id: a Strata server is read without its /metrics on the first poll after
+    a reconnect and whenever /metrics fails, and those polls must not end or restart the request. When
+    the engine named for the port changes, the per-slot records are dropped; the count goes on, so the
+    ids stay unique in the source's history.
     """
 
-    def __init__(self):
+    def __init__(self, count=0):
         self.requests = {}               # slot id -> state of the request last seen there
-        self.count = 0
+        self.count = count
         self.previous = None             # (prefill counter, decode counter) of the previous sample
         self.was_idle = {}
+        self.engine = None               # engine of the previous apply()
 
-    def apply(self, parsed, stats=None):
+    def _start(self, key, kind, **fields):
+        self.count += 1
+        record = dict(task=self.count, kind=kind, fresh=self.was_idle.get(key) is True,   # seen idle just before
+                      signature=None, base=None, total=None, elapsed=None)
+        record.update(fields)
+        self.requests[key] = record
+        return record
+
+    def apply(self, parsed, stats=None, engine=None):
+        if engine is not None and engine != self.engine:
+            if self.engine is not None:  # another engine on the port: its slot records do not carry over
+                self.requests, self.was_idle, self.previous = {}, {}, None
+            self.engine = engine
         if isinstance(stats, dict) and isinstance(stats.get('live'), dict):
             return self._apply_strata(parsed, stats['live'])
+        if engine == 'Strata':
+            return self._hold(parsed)
         counters = stats.get('counters') if isinstance(stats, dict) and isinstance(stats.get('counters'), dict) else {}
         scheduler = stats.get('scheduler') if isinstance(stats, dict) and isinstance(stats.get('scheduler'), dict) else {}
         current = (as_int(counters.get('computed_prefill_tokens')), as_int(counters.get('committed_decode_tokens')))
@@ -539,11 +561,13 @@ class SlotAdapter:
                 values['task'] = state['task'] if state else None
                 continue
             signature = (values['occupancy'], values['cached'])
-            if state is None or self.was_idle.get(key, True) or state['signature'] != signature:
-                self.count += 1
-                base = self.previous if self.previous and None not in self.previous else current
-                state = self.requests[key] = dict(task=self.count, signature=signature, base=base,
-                                                  fresh=self.was_idle.get(key) is True)   # seen idle just before
+            base = self.previous if self.previous and None not in self.previous else current
+            if state is None or self.was_idle.get(key, True):
+                state = self._start(key, 'counters', signature=signature, base=base)
+            elif state['kind'] != 'counters':
+                state.update(kind='counters', signature=signature, base=current)   # same request, read from here
+            elif state['signature'] != signature:
+                state = self._start(key, 'counters', signature=signature, base=base)
             self.was_idle[key] = False
             total, cached = values['occupancy'], values['cached']
             values.update(task=state['task'], fresh=state['fresh'], input=total, processed=None, decoded=None, phase='busy')
@@ -583,11 +607,13 @@ class SlotAdapter:
                 continue
             total, reused = as_int(live.get('prompt_tokens')), as_int(live.get('reused'))
             elapsed = live.get('elapsed_s') if isinstance(live.get('elapsed_s'), (int, float)) else None
-            if (request is None or self.was_idle.get(key, True) or request['total'] != total
-                    or (elapsed is not None and request['elapsed'] is not None and elapsed < request['elapsed'])):
-                self.count += 1
-                request = self.requests[key] = dict(task=self.count, total=total, elapsed=None,
-                                                    fresh=self.was_idle.get(key) is True)
+            if request is None or self.was_idle.get(key, True):
+                request = self._start(key, 'strata', total=total)
+            elif request['kind'] != 'strata' or request['total'] is None:
+                request.update(kind='strata', total=total, elapsed=None)   # same request, first seen with /metrics
+            elif request['total'] != total or (elapsed is not None and request['elapsed'] is not None
+                                               and elapsed < request['elapsed']):
+                request = self._start(key, 'strata', total=total)
             request['elapsed'] = elapsed
             self.was_idle[key] = False
             new_total = None if total is None else max(0, total-(reused or 0))
@@ -602,6 +628,30 @@ class SlotAdapter:
             values.update(task=request['task'], fresh=request['fresh'], processing=True, input=total, cached=reused,
                           processed=processed, decoded=decoded, phase=phase,
                           occupancy=None if total is None else total+decoded)
+        return parsed
+
+    def _hold(self, parsed):
+        """A Strata poll without the `live` block (first poll after a reconnect, /metrics failed or timed out):
+        a busy slot keeps the request it had, or gets a new id if it was idle or its prompt size changed between
+        two such polls; phase and progress stay unknown until /metrics answers again. The input is the slot's
+        n_prompt_tokens, as for a Strata without JSON /metrics."""
+        for values in parsed:
+            key = values['id']
+            request = self.requests.get(key)
+            if values['task'] is not None or values['processing'] is None:
+                continue
+            if not values['processing']:
+                self.was_idle[key] = True
+                values['task'] = request['task'] if request else None
+                continue
+            signature = (values['occupancy'], values['cached'])
+            if (request is None or self.was_idle.get(key, True)
+                    or (request['signature'] is not None and request['signature'] != signature)):
+                request = self._start(key, 'strata')
+            request['signature'] = signature
+            self.was_idle[key] = False
+            values.update(task=request['task'], fresh=request['fresh'], input=values['occupancy'],
+                          processed=None, decoded=None, phase='busy')
         return parsed
 
 
@@ -702,11 +752,15 @@ class LlamaCppSource:
     def _reset(self, now):
         self.props = None
         self.engine, self.engine_version = 'llama.cpp', None     # until the server says otherwise
-        self.adapter = SlotAdapter()
+        # The history outlives a reconnect, so InferDeck's own request numbers continue instead of restarting
+        # at 1 (a repeated number would merge or drop history rows), and Strata requests already in the history
+        # (random ids) are not added a second time when /metrics is read again.
+        previous = getattr(self, 'adapter', None)
+        self.adapter = SlotAdapter(previous.count if previous else 0)
         self.stats = None
         self.service = None          # /health "service" (Strata and PolyStrata say "strata")
         self.strata = None           # last GET /metrics of a Strata server (JSON)
-        self.strata_ids = None       # ids of its finished requests already in the history; None until first read
+        self.strata_ids = getattr(self, 'strata_ids', None)   # finished requests already in the history; None until first read
         self.trackers = {}
         self.slots_status = None
         self.slots_at = None
@@ -987,7 +1041,7 @@ class LlamaCppSource:
                 self.emit(now, 'warn', f'{self.engine} {self.label}: task ids went back (server restarted)')
                 self._restart(now)
                 break
-        parsed = self.adapter.apply(parsed, stats)       # engines without task ids; a no-op for llama.cpp
+        parsed = self.adapter.apply(parsed, stats, self.engine)     # engines without task ids; a no-op for llama.cpp
         seen = set()
         for values in parsed:
             key = values['id']
@@ -1825,7 +1879,8 @@ class Monitor:
         self.listener_names = {}      # pid -> image name of processes with a listening socket (machine thread only)
         self.pi = PiConfig(options.pi_agent_dir) if options.pi_agent_dir else None
         self.pi_value = None
-        self.errors = {}
+        self.errors = {}              # devices that could not be opened: fixed for the session
+        self.faults = {}              # polling thread or machine task -> its current run of failures
         self._own_last = None
         self.nvml = self.windows = self.counters = None
 
@@ -1861,6 +1916,27 @@ class Monitor:
         self.events.appendleft(entry)
         if key is not None:
             self.event_keys[key] = entry
+
+    def fault(self, now, label, error):
+        """A poll or machine task raised (lock held). Shown with its time while it lasts; a different error
+        of the same source closes the earlier run first."""
+        text = f'{type(error).__name__}: {error}'
+        fault = self.faults.get(label)
+        if fault is not None and fault['text'] != text:
+            self.recovered(now, label)
+            fault = None
+        if fault is None:
+            fault = self.faults[label] = dict(text=text, first=now, last=now, count=0)
+        fault['last'] = now
+        fault['count'] += 1
+
+    def recovered(self, now, label):
+        """The source or task ran without error again (lock held): its run of failures moves to the event log."""
+        fault = self.faults.pop(label, None)
+        if fault is None:
+            return
+        times = 'once' if fault['count'] == 1 else f"{fault['count']}× in {duration(fault['last']-fault['first'])}"
+        self.event(now, 'warn', f"{label}: {fault['text']} ({times}), working again")
 
     def limits(self, gpu):
         """(warn, alarm, from_device) for a GPU: its own regulation target and maximum unless set by option."""
@@ -2077,12 +2153,16 @@ class Monitor:
                 raw = source.fetch(began)
                 with self.lock:
                     source.interval = self.interval if isinstance(source, LlamaCppSource) else source.interval
-                    source.ingest(time.monotonic(), raw)
+                    now = time.monotonic()
+                    source.ingest(now, raw)
+                    self.recovered(now, source.label)
             except Exception as error:          # never let one malformed reply end the polling thread
                 with self.lock:
-                    self.errors[source.label] = f'{type(error).__name__}: {error}'
+                    self.fault(time.monotonic(), source.label, error)
             self.stop.wait(max(0.05, source.next_poll(began)-time.monotonic()))
         source.client.close()
+        with self.lock:
+            self.faults.pop(source.label, None)  # retired: nothing polls it any more
 
     def _machine_loop(self):
         due = {name: 0.0 for name in self.MACHINE_TASKS}
@@ -2095,7 +2175,11 @@ class Monitor:
                         self._machine_task(name, now)
                     except Exception as error:
                         with self.lock:
-                            self.errors[name] = f'{type(error).__name__}: {error}'
+                            self.fault(time.monotonic(), name, error)
+                    else:
+                        if name in self.faults:
+                            with self.lock:
+                                self.recovered(time.monotonic(), name)
             self.stop.wait(max(0.02, min(due.values())-time.monotonic()))
 
     def _machine_task(self, name, now):
@@ -2205,7 +2289,8 @@ class Monitor:
                         adapter=dict(adapter) if adapter else None, shared_peak=(self.peaks.get('shared') or Peak()).value,
                         cpu_series=list(self.cpu_series)[-40:], ram_low=(self.lows['ram_available'].value, self.lows['ram_available'].at),
                         commit_peak_session=(self.peaks.get('commit') or Peak()).value,
-                        events=list(self.events), errors=dict(self.errors), pi=self.pi_value, demo=isinstance(self, DemoMonitor),
+                        events=list(self.events), errors=dict(self.errors), faults={k: dict(v) for k, v in self.faults.items()},
+                        pi=self.pi_value, demo=isinstance(self, DemoMonitor),
                         cpu=cpu)
 
     def wall_offset(self):
@@ -2562,6 +2647,53 @@ def led_number(value, colour, ghost=True):
 LED_TEMP_WIDTH = 15                         # one temperature field: 9 columns of digits, a space, 5 of small text
 TINY_PREFILL = 512                          # new tokens; below one batch a prefill rate is start-up cost, not throughput
 
+# How much of a prompt had to be read: C cold (nothing from the cache), M mixed (a cached prefix plus new tokens),
+# W warm (the whole prompt from the cache), ? (the split is not reported or does not add up). Cold is about the
+# prompt, not the server: a server running for hours reads a prompt it has not seen cold. Prefill rates of cold
+# and mixed requests are not comparable (attention over the cached prefix, batch sizes), so rows carry the letter.
+PREFILL_KINDS = {'C': 'cold', 'M': 'mixed', 'W': 'warm', '?': 'unknown'}
+COLD_BLUE = '\x1b[94m'                      # bright blue: plain blue is hard to read on a black background
+PREFILL_KIND_STYLE = {'C': COLD_BLUE, 'M': '', 'W': GREEN, '?': GREY}
+HARD_COLD_PREFILL = 16384                   # new tokens from which a (nearly) cold prefill turns the LED digits blue
+HARD_COLD_NEW_SHARE = 0.98                  # share of the input that is new: a chat template or system prompt in the
+                                            # cache (287 of 65 888 tokens in the NInfer capture) does not make it cheap
+
+
+def hard_cold_prefill(slot):
+    """The expensive case: a long prefill that reads (nearly) the whole prompt anew. The new tokens are the stated
+    count, or those already processed while the length is not known."""
+    cached = slot.get('cached')
+    size = slot['new_total'] if slot.get('new_total') is not None else slot.get('processed') or 0
+    if cached is None or size < HARD_COLD_PREFILL:
+        return False
+    return size >= HARD_COLD_NEW_SHARE*(size+cached)
+
+
+def prefill_kind(cached, new, total=None):
+    if new is None and cached is not None and total is not None:
+        new = total-cached
+    if cached is None or new is None or cached < 0 or new < 0 or cached+new <= 0:
+        return '?'
+    if total is not None and cached+new != total:
+        return '?'                          # cached and new do not make up the input: not reliable
+    return 'C' if cached == 0 else 'W' if new == 0 else 'M'
+
+
+def row_prefill_kind(row):
+    """For a finished request; an input derived from the log's context end or bounds is not used as a check."""
+    total = None if row.get('input_derived') else row.get('input')
+    return prefill_kind(row.get('cached'), row.get('new'), total)
+
+
+def slot_prefill_kind(slot):
+    """For the running request. The request length counts only where it is stated (log, engine) and exact; before
+    that a new token already processed tells cold from mixed, and warm needs the stated length."""
+    stated = slot.get('input_basis') in ('log', 'engine') and not slot.get('input_approx')
+    if stated and slot.get('new_total') is not None:
+        return prefill_kind(slot.get('cached'), slot['new_total'], slot.get('input'))
+    processed = slot.get('processed')
+    return prefill_kind(slot.get('cached'), processed) if processed else '?'
+
 
 def led_temperature(value, colour, ghost=True):
     """A temperature in a fixed 9-column LED field (three rows): a narrow leading 1 for 100 °C and more, two digits."""
@@ -2774,6 +2906,9 @@ def slot_rows(frame, snap, server, slot, width, graph, shift, wall, multi, serie
         bits.append(f'slot {slot["id"]}')
     if slot['running']:
         bits.append(f"task {slot['task']}")
+        kind = slot_prefill_kind(slot)
+        if phase in ('prefill', 'decode') and kind != '?':
+            bits.append(f"{PREFILL_KIND_STYLE[kind]}{PREFILL_KINDS[kind]} prefill{RESET}")
         if slot['task_elapsed'] is not None:
             exact = slot['task_elapsed_exact']
             bits.append(f"request {'' if exact or slot['start_seen'] else '≥ '}"
@@ -2832,7 +2967,9 @@ def slot_rows(frame, snap, server, slot, width, graph, shift, wall, multi, serie
         if avg is not None:
             extra.append(f"request {rate_text(avg)}")
         if last_value is not None:
-            extra.append(f"{GREY}last done{RESET} {rate_text(last_value)}")
+            kind = row_prefill_kind(sized) if name == 'prefill' and sized else '?'
+            letter = f" {PREFILL_KIND_STYLE[kind]}{kind}{RESET}" if kind != '?' else ''   # cold and mixed rates differ
+            extra.append(f"{GREY}last done{RESET} {rate_text(last_value)}{letter}")
         if width >= 100 and extra:
             if visible(line)+2+visible('   '.join(extra)) > budget and avg is not None:
                 moved.append(f"{name} {rate_text(avg)}")        # no room beside the temperatures: shown in the legend row
@@ -2845,7 +2982,11 @@ def slot_rows(frame, snap, server, slot, width, graph, shift, wall, multi, serie
         if phase == 'decode':
             value, tint, caption = decode_live, GREEN, ('DECODE', 'live')
         elif phase == 'prefill':
-            value, tint, caption = prefill_live, YELLOW, ('PREFILL', 'live')
+            kind = slot_prefill_kind(slot)
+            name = 'PREFILL' if kind == '?' else f"{PREFILL_KINDS[kind].upper()} PREFILL"
+            # A long, (nearly) cold prefill is the expensive case: blue digits, so its rate is not read against
+            # the rate of a request that reuses a cached prefix.
+            value, tint, caption = prefill_live, COLD_BLUE if hard_cold_prefill(slot) else YELLOW, (name, 'live')
         else:
             value, tint, caption = last_decode, GREY, ('DECODE', 'last request')
         digits = led_number(value, tint, ghost=big == 'led')
@@ -2877,6 +3018,9 @@ def input_line(slot, phase, width):
         share = percent(last['cached'], last['input'])
         if share is not None:
             text += f" = {tok(last['cached'])} cached ({share:.1f}%) + {tok(last['new'])} new"
+        kind = row_prefill_kind(last)
+        if kind != '?':
+            text += f" {GREY}·{RESET} {PREFILL_KIND_STYLE[kind]}{PREFILL_KINDS[kind]}{RESET}"
         text += f"   output {'' if last['output_exact'] or last['output'] is None else '~'}{tok(last['output'])}"
         if last['prefill_s'] is not None and width >= 110:
             text += f"   prefill {duration(last['prefill_s'], approx=not last['prefill_exact'])}"
@@ -3118,7 +3262,7 @@ def hardware_panel(frame, snap, width, wide, graph):
 
 
 HISTORY_COLUMNS = [  # (key, title, width, minimum terminal width)
-    ('task', 'task', 6, 0), ('end', 'done', 8, 0), ('input', 'input', 7, 0), ('cached', 'cached', 6, 0),
+    ('task', 'task', 6, 0), ('end', 'done', 8, 0), ('input', 'input', 7, 0), ('cached', 'cached', 8, 0),
     ('new', 'new', 6, 0), ('prefill_s', 'prefill', 8, 0), ('prefill_rate', 'tok/s', 6, 70), ('output', 'output', 6, 0),
     ('decode_s', 'decode', 8, 80), ('decode_rate', 'tok/s', 6, 0), ('ctx_end', 'context', 7, 100), ('status', 'status', 10, 90),
     ('source', 'src', 7, 110)]
@@ -3151,9 +3295,12 @@ def history_panel(frame, snap, servers, width, wall):
                 continue
             if key == 'end':
                 text = clock(wall(value)) if value is not None else '—'
-            elif key == 'cached':
+            elif key == 'cached':            # share of the input from the cache, then C / M / W / ?
                 share = percent(value, row.get('input'))
-                text = '—' if share is None else f'{share:.1f}%'
+                kind = row_prefill_kind(row)
+                text = ('—' if share is None else f'{share:.1f}%')+' '
+                cells.append(f"{text:>{size-1}}{PREFILL_KIND_STYLE[kind]}{kind}{RESET}")
+                continue
             elif key in ('prefill_s', 'decode_s'):
                 text = duration(value, approx=not row['prefill_exact' if key == 'prefill_s' else 'decode_exact'])
             elif key == 'output':
@@ -3179,17 +3326,23 @@ def history_panel(frame, snap, servers, width, wall):
 
 def events_panel(frame, snap, width, wall):
     events = snap.get('events') or []
-    errors = snap.get('errors') or {}
-    if not events and not errors:
+    errors = {label: text for label, text in (snap.get('errors') or {}).items() if label not in ('gpu', 'gpu_counters', 'system')}
+    faults = snap.get('faults') or {}
+    if not events and not errors and not faults:
         return
     frame.add(8.5, rule('events', width, GREY), 'events:title')
-    lines = [f" {RED}{label}: {text}{RESET}" for label, text in errors.items() if label not in ('gpu', 'gpu_counters', 'system')]
+    failing = [f" {RED}{label}: {text}{RESET}" for label, text in errors.items()]
+    for label, fault in sorted(faults.items(), key=lambda item: -item[1]['last']):   # failing now: time of the last one
+        times = '' if fault['count'] == 1 else f" {GREY}({fault['count']}× since {clock(wall(fault['first']))}){RESET}"
+        failing.append(f" {GREY}{clock(wall(fault['last']))}{RESET}  {RED}{label}: {fault['text']}{RESET}{times}")
+    lines = []
     for at, level_name, text in events[:20]:
         colour = {'alarm': RED, 'warn': YELLOW}.get(level_name, GREY)
         lines.append(f" {GREY}{clock(wall(at))}{RESET}  {colour}{text}{RESET}")
-    if width >= 110:                       # two events per row on wide screens
+    if width >= 110:                       # two events per row on wide screens; current errors keep a full row
         half = (width-1)//2
         lines = [fit(lines[i], half)+' '+(lines[i+1] if i+1 < len(lines) else '') for i in range(0, len(lines), 2)]
+    lines = failing+lines
     for index, line in enumerate(lines):
         frame.add((8.51 if index < 3 else 9.51)+index*0.001, line, 'events')
 
@@ -3204,7 +3357,8 @@ def help_panel(frame, width):
              'peaks and minimums are since InferDeck started (or since r) · ~ marks times measured by polling',
              'GPU°C / CPU°C: the temperature now, pk = session peak, W = power now · CPU from an ACPI thermal zone',
              'PCIe RX / TX: seen from the GPU (RX = host to GPU), mean of the last 5 s · (rate) = prefill under 512 tokens',
-             'shared GPU memory is shown without judgement: spill for one engine, pinned host memory by design for another']
+             'shared GPU memory is shown without judgement: spill for one engine, pinned host memory by design for another',
+             'cached C/M/W: cold (nothing cached), mixed, warm (all cached), ? = not reported · blue digits: long cold prefill']
     frame.add(8, rule('help', width, CYAN), 'help:title')
     for index, line in enumerate(lines):
         frame.add(8.01+index*0.01, ' '+line, 'help')
@@ -3240,6 +3394,9 @@ def footer_line(snap, offline, width):
             name = f":{server['port']}" if local else server['label']
             names.append(name if server['kind'] == 'llama.cpp' else f"{server['kind']} {name}")
         parts.append(f"{GREY}offline: {', '.join(names)}{RESET}")
+    faults = snap.get('faults') or {}
+    if faults:
+        parts.append(f"{RED}! {len(faults)} failing: {', '.join(sorted(faults))}{RESET}")
     if not parts:
         parts.append(f"{GREY}no warnings{RESET}")
     return ' ' + '   '.join(parts)
