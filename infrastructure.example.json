@@ -1,13 +1,15 @@
 {
-  "local": "LAPTOP",
   "hosts": [
     {
       "name": "GPUBOX",
       "ssh": "gpubox",
-      "unified_memory": true,
       "discover_engine_logs": true,
       "endpoints": [
-        {"name": "Inference", "adapter": "llama.cpp", "port": 18194, "key_file": "~/.config/inference/api.key", "engine_log": true}
+        {
+          "name": "Inference",
+          "adapter": "llama.cpp",
+          "port": 8080
+        }
       ]
     }
   ]

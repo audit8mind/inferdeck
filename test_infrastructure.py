@@ -408,6 +408,13 @@ class InfrastructureTests(unittest.TestCase):
             self.assertIsNone(deck.parse_options(['--demo'], saved_inventory=True).inventory)
         self.assertIsNone(deck.parse_options([]).inventory)
 
+    def test_example_inventory_is_valid_and_names_this_computer(self):
+        config = infra.inventory(str(Path(__file__).with_name('infrastructure.example.json')))
+        self.assertEqual(config['local'], infra.socket.gethostname())
+        self.assertEqual([(h['name'], h['ssh']) for h in config['hosts']], [('GPUBOX', 'gpubox')])
+        options = deck.parse_options(['--infrastructure', str(Path(__file__).with_name('infrastructure.example.json'))])
+        self.assertEqual([h['name'] for h in options.inventory['hosts']], ['GPUBOX'])
+
     def test_length_reported_by_loop_guard_and_model_alias(self):
         source = self.monitor.sources[0]
         source.ingest(10, dict(slots=(200, [dict(id=0, n_ctx=139264, is_processing=False)], None),

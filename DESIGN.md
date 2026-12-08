@@ -5,6 +5,27 @@ The development was done against a live llama.cpp server, which was only read
 nothing was restarted. The findings below are reproduced from that server and are part of this
 document's rationale.
 
+## Guiding principle: a calm instrument
+
+InferDeck is first of all a live instrument that stays visible all day and is read in passing.
+It favours visual calm, stable positions, recognition at a glance and quick reading. It avoids
+showing and hiding rows on its own, rows that jump, and layouts that change with the data. New
+telemetry has to add insight, not visual activity. The LED digits and the compact technical
+presentation are part of its character. After several hours beside other work it should still
+be pleasant to watch.
+
+In practice:
+
+- A row that exists keeps its place. Missing values read as `—`, an idle slot keeps its detail row
+  and an unlit LED field, a not yet filled history keeps its height.
+- Rows do not expire on a timer. A finished request stays until a newer one replaces it; a transient
+  read error keeps the last state instead of collapsing a block.
+- Heights do not follow the data or the window. A larger window gets no extra rows that then shift
+  everything below them; only a window too small for everything drops the least important rows.
+- Labels and ages that change every second (such as "sampled 0.4 s ago") are left out unless they
+  warn; a reading older than 15 s is marked stale.
+- Before a new field is added, it has to answer a question the screen could not answer before.
+
 ## 1. What was wrong with the earlier implementation
 
 Defects found and fixed in this version (all reproduced; the first four against a live server):
