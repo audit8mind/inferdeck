@@ -1,5 +1,6 @@
 """Host inventory and SSH transport for InferDeck's optional infrastructure view."""
 import base64
+import datetime
 import collections
 import json
 from pathlib import Path
@@ -13,7 +14,8 @@ import time
 
 PROBE = Path(__file__).with_name('host_probe.py')
 STALE_SECONDS = 15
-RECENT_KEEP = 6                 # finished requests kept across a replaced tracker (the overview lists six)
+RECENT_KEEP = 10                # finished requests kept across a replaced tracker (the overview lists ten)
+DOWN_STATES = ('API unreachable', 'stale', 'awaiting sample', 'offline')   # an endpoint that is not answering
 TREND_LENGTH = 120              # one sample per second per host and series
 PROCESS_ROWS = 2                # GPU process rows per host that reports processes; they keep their place
 
@@ -33,6 +35,14 @@ def slot_rates(host):
                 decode += slot['decode_rate']
             elif phase == 'prefill' and slot.get('prefill_rate') is not None:
                 prefill += slot['prefill_rate']
+        outside = ep.get('outside')
+        if outside and outside.get('rate') is not None:
+            # A Strata request served outside its slots: the slots read idle, the engine is not.
+            decode, prefill = decode or 0.0, prefill or 0.0
+            if outside['phase'] == 'prefill':
+                prefill += outside['rate']
+            else:
+                decode += outside['rate']
     return decode, prefill
 
 
@@ -49,28 +59,22 @@ class HostTrends:
         self.processes, self.more = {}, {}
 
     def track_processes(self, name, current, now):
-        """Fixed rows of GPU processes: a process keeps its row while it runs, an ended one stays (with its end
-        time) until a new process needs the row. `current` is None while the host sends no list."""
+        """Fixed rows of active GPU processes: a process keeps its row while it runs; once its PID has ended the
+        row is empty (the height stays) until a new process needs it. `current` is None while the host sends no
+        list."""
         rows = self.processes.setdefault(name, [None]*PROCESS_ROWS)
         if current is None:
             return
         live = {p['pid']: p for p in current if p.get('activity') != 'last seen'}
         for index, row in enumerate(rows):
-            if row is None:
-                continue
-            if row['pid'] in live:
-                rows[index] = dict(live.pop(row['pid']), ended=None)
-            elif row.get('ended') is None:
-                rows[index] = dict(row, ended=now)
+            if row is not None:
+                rows[index] = live.pop(row['pid'], None)
         waiting = sorted(live.values(), key=lambda p: (p.get('activity') != 'active', p['pid']))
         for process in list(waiting):
             free = [i for i, row in enumerate(rows) if row is None]
-            ended = sorted((i for i, row in enumerate(rows) if row is not None and row.get('ended') is not None),
-                           key=lambda i: rows[i]['ended'])
-            target = (free + ended or [None])[0]
-            if target is None:
+            if not free:
                 break
-            rows[target] = dict(process, ended=None)
+            rows[free[0]] = process
             waiting.remove(process)
         self.more[name] = len(waiting)
 
@@ -116,17 +120,74 @@ def inventory(path):
         for flag in ('unified_memory', 'discover_engine_logs'):
             if not isinstance(host.get(flag, False), bool):
                 raise ValueError(f'{flag} must be a boolean')
+        for key in ('profile_lock', 'profile_log'):
+            if key in host and not isinstance(host[key], str):
+                raise ValueError(f'{key} must be a path')
+        led_ports = host.get('led_ports')
+        if led_ports is not None and (not isinstance(led_ports, list)
+                                      or not all(type(p) is int and 0 < p < 65536 for p in led_ports)):
+            raise ValueError('led_ports must be a list of port numbers')
         endpoints = set()
         for endpoint in host.setdefault('endpoints', []):
             if (not name(endpoint['name']) or endpoint['name'] in endpoints
-                    or endpoint['adapter'] not in ('openai', 'llama.cpp')
+                    or endpoint['adapter'] not in ('openai', 'llama.cpp', 'gufo')
                     or type(endpoint['port']) is not int or not 0 < endpoint['port'] < 65536
                     or not isinstance(endpoint.get('engine_log', False), bool)
                     or endpoint.get('address', '127.0.0.1') not in ('127.0.0.1', '::1')
-                    or ('key_file' in endpoint and not isinstance(endpoint['key_file'], str))):
+                    or ('key_file' in endpoint and not isinstance(endpoint['key_file'], str))
+                    or ('group' in endpoint and not name(endpoint['group']))
+                    or not isinstance(endpoint.get('profiles', {}), dict)
+                    or not all(name(k) and isinstance(u, str) and re.fullmatch(r'[A-Za-z0-9_.@-]{1,120}\.service', u)
+                               for k, u in endpoint.get('profiles', {}).items())):
                 raise ValueError('Invalid or duplicate endpoint')
             endpoints.add(endpoint['name'])
     return config
+
+
+def journal_row(record, now):
+    """A finished request as Gufo measured it, in the shape of a recent-table row. `end` is on this process's
+    monotonic clock, derived from Gufo's wall-clock completion time."""
+    stamp = re.sub(r'(\.\d{6})\d+', r'\1', record['completed'])
+    try:
+        end = datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp() - (time.time() - now)
+    except ValueError:
+        end = now
+    finish, outcome = record.get('finish'), record.get('outcome')
+    if finish == 'cancelled' or outcome not in (None, 'completed'):
+        status = 'cancelled'
+    else:
+        status = {'stop': 'done', 'length': 'length', 'tool_calls': 'done'}.get(finish, 'ended')
+    ms = lambda key: record[key] / 1000 if isinstance(record.get(key), (int, float)) else None
+    task = record['request'][1:]
+    if record.get('kind') == 'image':
+        failed = not isinstance(record.get('status'), int) or record['status'] >= 400 or outcome not in (None, 'completed')
+        return dict(slot='–', task=int(task) if task.isdigit() else record['request'], end=end, source='journal',
+                    kind='image', status='failed' if failed else 'image', server_elapsed=ms('duration_ms'),
+                    error=record.get('error') or (str(record.get('status')) if failed else None),
+                    image_size=record.get('size'), image_steps=record.get('steps'), image_mode=record.get('mode'),
+                    image_references=record.get('references'), encode_s=ms('prompt_ms'), denoise_s=ms('denoise_ms'),
+                    vae_s=ms('vae_ms'))
+    return dict(slot='–', task=int(task) if task.isdigit() else record['request'], end=end, source='journal',
+                status=status, input=record.get('prompt_tokens'), cached=record.get('cached_tokens'),
+                new=record.get('prefill_tokens'), output=record.get('generated_tokens'), output_exact=True,
+                server_elapsed=ms('duration_ms'), engine_first_token_s=ms('ttft_ms'),
+                prefill_rate=record.get('prefill_tps') or None, prefill_exact=True,
+                decode_rate=record.get('decode_tps') or None, decode_exact=True)
+
+
+def strata_row(record, now):
+    """A finished request as Strata recorded it (/metrics "requests"). `time` is the request's start on the wall
+    clock; `end` goes onto this process's monotonic clock like the Gufo journal rows."""
+    end = record['time'] + (record.get('duration_s') or 0) - (time.time() - now)
+    status = {'stop': 'done', 'length': 'length', 'tool_calls': 'done', 'cancelled': 'cancelled'}.get(record.get('finish'), 'ended')
+    prompt, reused = record.get('prompt_tokens'), record.get('reused') or 0
+    new = prompt - reused if isinstance(prompt, int) else None
+    seconds = record['prompt_ms'] / 1000 if isinstance(record.get('prompt_ms'), (int, float)) and record['prompt_ms'] > 0 else None
+    return dict(slot='–', task=str(record.get('id', ''))[:6], end=end, source='strata', status=status,
+                input=prompt, cached=reused, new=new, output=record.get('output_tokens'), output_exact=True,
+                server_elapsed=record.get('duration_s'), engine_first_token_s=record.get('first_engine_token_s'),
+                prefill_rate=round(new / seconds, 1) if new and seconds else None, prefill_exact=True,
+                decode_rate=record.get('decode_tok_s') or None, decode_exact=True)
 
 
 def endpoint_status(data, adapter):
@@ -146,8 +207,12 @@ def endpoint_status(data, adapter):
         return 'models listed · readiness unknown' if data.get('models') else 'readiness unknown'
     if data.get('health') != 'ok':
         return 'readiness unknown'
+    if data.get('image'):
+        return 'ready · image generation'
     if not isinstance(data.get('slots'), list):
         return 'ready · slots unavailable'
+    if data.get('embedding') and not data.get('metrics'):
+        return 'ready · embeddings'
     if not data.get('metrics'):
         return 'ready · metrics unavailable'
     return 'ready'
@@ -197,6 +262,13 @@ def direct_hosts(name, snap):
             continue
         ep = direct_endpoint(server, snap['processes'])
         (local['endpoints'] if server['local_machine'] else unassigned).append(ep)
+    for old in snap.get('retired', []):
+        # A stopped local server: no slots, only what it finished while it ran.
+        local['endpoints'].append(dict(name=old['label'], port=old['port'], adapter=old['engine'],
+                                       models=[old['model']] if old.get('model') else [],
+                                       state='stopped ' + time.strftime('%H:%M', time.localtime(old['stopped'])),
+                                       age=None, model_file=old.get('model_file'), slots=None, rates={},
+                                       history=old['history'], kv_pool=None))
     result = [local]
     if unassigned:
         result.append(dict(name='Endpoint / host unassigned', platform=None, state='', age=None, hardware={},
@@ -218,6 +290,9 @@ class RemoteEndpoint:
         self.carried = []           # finished requests from before the tracker was last replaced
         self.slots_at, self.last_slots = None, None
         self.gone = False           # a discovered listener that has ended; its block stays until replaced
+        self.engine = None          # the engine that owned the port at the last sample, kept while it is stale
+        self.journal = None         # finished requests from the engine's own journal (Gufo), newest first
+        self.strata = False         # the server has shown Strata's live block once; its "outside slots" row stays
 
     def ingest(self, now, data):
         slots = isinstance(data.get('slots'), list)
@@ -234,6 +309,22 @@ class RemoteEndpoint:
             self.recent = []
         self.log_id = log_id
         self.data, self.at = data, now
+        if data.get('engine'):
+            self.engine = data['engine']
+        if isinstance(data.get('strata_live'), dict):
+            self.strata = True
+        if isinstance(data.get('journal'), list):
+            # The engine's own record replaces the poll-derived rows: exact counts, rates and cancellations.
+            rows = [journal_row(r, now) for r in data['journal'] if isinstance(r, dict) and r.get('completed')]
+            self.journal = (sorted(rows, key=lambda r: r['end'], reverse=True) + (self.journal or []))[:RECENT_KEEP]
+        if isinstance(data.get('strata_requests'), list):
+            # Strata reports its last requests on every poll: merge by request id, newest first.
+            rows = {r['task']: r for r in self.journal or []}
+            for record in data['strata_requests']:
+                if isinstance(record.get('time'), (int, float)) and record.get('id'):
+                    row = strata_row(record, now)
+                    rows.setdefault(row['task'], row)
+            self.journal = sorted(rows.values(), key=lambda r: r['end'], reverse=True)[:RECENT_KEEP]
         self.valid = True
         if slots:
             self.slots_at, self.last_slots = now, data['slots']
@@ -242,6 +333,7 @@ class RemoteEndpoint:
                                          metrics=(data.get('metrics_status'), metrics or None, None)))
         if log_id:
             self.source.set_log(log_id, None)
+            self.source.embedding = bool(data.get('embedding'))
             if data.get('log_lines'):
                 self.source.ingest_log_events(data['log_lines'], now)
         else:
@@ -260,10 +352,15 @@ class RemoteEndpoint:
             state = 'offline'
         elif not fresh:
             state = 'stale' if age is not None else 'awaiting sample'
-        result = dict(name=self.config['name'], adapter=self.config['adapter'], port=self.config['port'], age=age, state=state,
+        result = dict(name=self.config['name'], adapter=self.config['adapter'], engine=self.engine,
+                      port=self.config['port'], age=age, state=state, image=bool(self.data.get('image')),
+                      strata=self.strata, outside=None, group=self.config.get('group'), gone=self.gone,
+                      embedding=bool(self.data.get('embedding')), last_models=self.data.get('models'),
+                      profiles=self.config.get('profiles') or {},
                       models=self.data.get('models') if fresh else None, slots=None, rates={},
                       kv_pool=self.data.get('kv_pool') if fresh and self.data.get('health') == 'ok' else None,
-                      history=[r for r in self.recent + self.carried if r.get('end') is not None])
+                      history=self.journal if self.journal is not None else
+                      [r for r in self.recent + self.carried if r.get('end') is not None])
         # A single /slots read that fails (a busy server can miss the 3 s timeout) keeps the last slot rows for up
         # to STALE_SECONDS, so the block does not collapse and reappear; the state line names the gap.
         recent_slots = self.slots_at is not None and 0 <= now - self.slots_at <= STALE_SECONDS
@@ -272,6 +369,29 @@ class RemoteEndpoint:
             current = self.data['slots'] if isinstance(self.data.get('slots'), list) else self.last_slots
             observed = {s['id']: s.get('is_processing') for s in current}
             result['slots'] = [dict(s, phase=s['activity'], observed=observed.get(s['id'])) for s in view['slots']]
+            live = self.data.get('strata_live')
+            per_slot = {e['slot']: e for e in live.get('slots') or [] if isinstance(e, dict)} if live else {}
+            if any(e.get('state') not in (None, 'idle') for e in per_slot.values()):
+                # Strata reports each slot's state and rate in its live block (/slots has no n_decoded). Its per-slot
+                # tok_s is the mean since the request started (generated / elapsed), hence marked as not exact.
+                reading = [e for e in per_slot.values() if e.get('state') in ('reading', 'prefill', 'prefilling')]
+                for slot in result['slots']:
+                    entry = per_slot.get(slot['id'])
+                    if not entry or not slot['observed']:
+                        continue
+                    if entry in reading:
+                        # The live block's prefill rate is the running prompt's; it belongs to a slot only when one reads.
+                        rate = live.get('prefill_tok_s_mean') if len(reading) == 1 else None
+                        slot.update(phase='prefill', activity='prefill', prefill_rate=rate or None)
+                    elif entry.get('state') in ('decoding', 'generating'):
+                        slot.update(phase='decode', activity='decode', decode_rate=entry.get('tok_s') or None,
+                                    decode_exact=False)
+            elif live and len(result['slots']) == 1 and result['slots'][0]['observed']:
+                # Strata serves one request at a time and reports its phase and rate itself (no n_decoded in /slots).
+                reading = live.get('state') == 'reading'
+                rate = live.get('prefill_tok_s_mean') if reading else live.get('tok_s') or live.get('tok_s_mean')
+                phase = 'prefill' if reading else 'decode'
+                result['slots'][0].update(phase=phase, activity=phase, **{phase + '_rate': rate or None})
             if self.data.get('metrics'):
                 result['rates'] = view['recent_rates']
         elif self.last_slots:
@@ -280,6 +400,16 @@ class RemoteEndpoint:
             phase = 'offline' if self.gone or state in ('API unreachable', 'stale') else 'no data'
             result['slots'] = [dict(id=s['id'], n_ctx=s.get('n_ctx'), occupancy=None, observed=None, running=None,
                                     phase=phase, activity=phase) for s in self.last_slots]
+        live = self.data.get('strata_live') if fresh else None
+        if live and live.get('running') and live.get('outside_slots'):
+            # Strata can serve a request outside its slots (no slot id): /slots then reads idle while the engine works.
+            reading = live.get('state') == 'reading'
+            result['outside'] = dict(
+                state=live.get('state'), detail=live.get('phase'), phase='prefill' if reading else 'decode',
+                rate=(live.get('prefill_tok_s_mean') if reading else live.get('tok_s') or live.get('tok_s_mean')) or None,
+                mean=live.get('tok_s_mean'), prompt=live.get('prompt_tokens'), read=live.get('prompt_read'),
+                total=live.get('prompt_total'), generated=live.get('generated'), max_tokens=live.get('max_tokens'),
+                reused=live.get('reused'), count=live['outside_slots'])
         return result
 
 
@@ -291,6 +421,8 @@ class RemoteHost:
         self.discover = discover
         self.read_logs = read_logs
         self.discovery_available = None
+        self.shown = {}             # group -> names of the endpoints shown last
+        self.profiles, self.profiles_at = None, None     # the profile switcher's state as the probe read it
         self.lock = threading.Lock()
         self.state = 'connecting'
         self.at, self.hardware, self.process = None, {}, None
@@ -300,6 +432,8 @@ class RemoteHost:
             self.state = 'connected'
             if topic is None:
                 self.at, self.hardware = now, data
+            elif topic == '!profiles':
+                self.profiles, self.profiles_at = data, now
             elif topic == '!discovery':
                 self.discovery_available = data['available']
                 if self.discovery_available:
@@ -332,13 +466,66 @@ class RemoteHost:
             return dict(name=self.config['name'], platform='Linux', state=self.state, age=age,
                         discovery_available=self.discovery_available if connected else None,
                         unified_memory=self.config.get('unified_memory', False),
+                        led_ports=self.config.get('led_ports'),
                         hardware=self.hardware if connected and age is not None and age <= STALE_SECONDS else {},
-                        endpoints=[e.view(now, connected) for e in self.endpoints.values()])
+                        endpoints=self.endpoint_views(now, connected, connected and self.profiles_at is not None
+                                                      and now - self.profiles_at <= STALE_SECONDS))
+
+    def endpoint_views(self, now, connected, profiles_fresh=False):
+        units = (self.profiles or {}).get('units') or {} if profiles_fresh else {}
+        switching = profiles_fresh and (self.profiles or {}).get('switching')
+        views = []
+        for key, endpoint in self.endpoints.items():
+            view = endpoint.view(now, connected)
+            # The chosen profile is the switcher's (its systemd unit runs), shown beside the engine's observed state.
+            states = {name: units.get(unit) for name, unit in view['profiles'].items()}
+            view.update(discovered=isinstance(key, tuple), standby=False, alternatives=[], switching=None, no_profile=False,
+                        profile=next((n for n, s in states.items() if s in ('active', 'activating', 'reloading')), None),
+                        profile_states=states)
+            views.append(view)
+        groups = {}
+        for view in views:
+            if view['group'] and not view['discovered']:
+                groups.setdefault(view['group'], []).append(view)
+        for group, members in groups.items():
+            # Profiles that cannot run at the same time (one engine replaces the other) share one place. The one that
+            # answers is shown with its slots and LEDs; the others are one standby line. While none answers (a switch
+            # in progress, the host unreachable), the one shown last keeps its place.
+            # The switcher's choice decides when it is known; an engine that answers is shown in any case. During a
+            # switch the endpoint shown before keeps its place and height and says where the switch goes.
+            chosen = [v['name'] for v in members if v['profile'] or v['state'] not in DOWN_STATES]
+            if chosen and not switching:
+                self.shown[group] = chosen
+            # Every unit read and none runs, nothing answers and no switch is under way: no profile is chosen (an engine
+            # stopped on purpose, e.g. for a test server). The group is then not shown at all, unless a unit failed.
+            known = any(s is not None for v in members for s in v['profile_states'].values())
+            idle = known and not chosen and not switching
+            kept = [n for n in self.shown.get(group, []) if any(v['name'] == n for v in members)]
+            shown = kept or chosen or [members[0]['name']]
+            for view in members:
+                view['standby'] = idle or view['name'] not in shown
+            # Profiles at rest are not named on the live screen; one whose unit is in another state (failed, stopping)
+            # is, because only then does the switcher's state tell something.
+            alternatives = []
+            for v in members:
+                if v['standby']:
+                    alternatives += [f"{v['name']} :{v['port']} ({n} {s})" for n, s in v['profile_states'].items()
+                                     if s not in (None, 'inactive')]
+            if idle:
+                if alternatives:
+                    members[0].update(standby=False, no_profile=True, alternatives=alternatives)
+                continue
+            last = [v for v in members if not v['standby']][-1]
+            last['alternatives'] = alternatives
+            if switching:
+                last['switching'] = self.profiles.get('target') or '?'
+        return views
 
     def run(self, stop):
         endpoints = [dict(e, engine_log=self.read_logs and e.get('engine_log', False)) for e in self.config['endpoints']]
         options = dict(endpoints=endpoints, discover=self.discover,
-                       discover_engine_logs=self.read_logs and self.config.get('discover_engine_logs', False))
+                       discover_engine_logs=self.read_logs and self.config.get('discover_engine_logs', False),
+                       profile_lock=self.config.get('profile_lock'), profile_log=self.config.get('profile_log'))
         config = base64.b64encode(json.dumps(options).encode()).decode()
         command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
                    '-o', 'ConnectTimeout=4', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
