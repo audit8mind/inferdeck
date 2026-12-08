@@ -106,6 +106,10 @@ class InfrastructureTests(unittest.TestCase):
             self.assertLess(line.index('DECODE'), 24)
         slot.update(activity='prefill', prefill_rate=200, cached=0, new_total=20000)
         self.assertIn(deck.COLD_BLUE, deck.host_led_rows(host, 120, False)[0])
+        slot.update(observed=False, activity='idle')                 # an idle slot keeps an unlit field
+        idle = deck.ANSI.sub('', deck.host_led_rows(host, 120, False)[0])
+        self.assertIn('IDLE', idle)
+        self.assertLess(idle.index('IDLE'), 24)
         ep['slots'] = None
         self.assertNotIn('tok/s', ''.join(deck.host_led_rows(host, 120, False)))
         self.assertEqual(deck.ANSI.sub('', deck.host_led_rows(host, 120, False)[0]).index('GPU'), 114)
@@ -147,13 +151,14 @@ class InfrastructureTests(unittest.TestCase):
             dict(slot=2, task=3, end=8, source='slots', status='done', new=4, output=35),
         ]
         snap = self.monitor.snapshot(11)
-        rows = {line.split()[2]: line.split() for line in
+        rows = {line.split()[3]: line.split() for line in
                 deck.ANSI.sub('', '\n'.join(deck.render(snap, 150, 35))).splitlines()
-                if line.startswith('    ') and len(line.split()) > 2 and line.split()[0] in ('limit', 'done')}
+                if line.startswith('    ') and len(line.split()) > 3 and line.split()[0] in ('limit', 'done')}
         self.assertEqual(rows['1'][0], 'limit')
         self.assertIn("6'144", rows['1'])
         self.assertIn('engine', rows['1'])
-        self.assertEqual((rows['2'][4], rows['2'][-3], rows['2'][-1]), ('poll', '—', '—'))   # new, out, decode unknown
+        self.assertIn('poll', rows['2'])
+        self.assertEqual((rows['2'][-3], rows['2'][-1]), ('—', '—'))   # output and decode unknown
         self.assertIn('≥35', rows['3'])
         narrow = deck.ANSI.sub('', '\n'.join(deck.render(snap, 90, 35)))     # two-line form below the table width
         for expected in ('Token limit', "out 6'144", 'engine 1st', 'fresh —', 'out —', 'out ≥35'):
@@ -170,9 +175,63 @@ class InfrastructureTests(unittest.TestCase):
         plain = deck.ANSI.sub('', frame)
         endpoint = next(line for line in plain.splitlines() if 'example' in line)
         self.assertNotIn(' ago', endpoint)
-        self.assertEqual([int(line.split()[2]) for line in plain.splitlines()
-                          if line.startswith('    done ')], [7, 6, 5, 4, 3, 2])
+        self.assertEqual([int(line.split()[3]) for line in plain.splitlines()
+                          if line.startswith('    done ')], [7, 6, 5, 4, 3, 2])               # newest first
         self.assertEqual(sum(line.lstrip().startswith('recent ') for line in plain.splitlines()), 1)
+        later = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(400), 145, 48)))
+        self.assertEqual(sum(line.startswith('    done ') for line in later.splitlines()), 6)   # rows do not expire
+
+    def test_failed_slot_read_keeps_slots_and_history(self):
+        busy = dict(self.sample, slots=[{'id': 0, 'id_task': 9, 'is_processing': True, 'n_ctx': 4096,
+                                         'n_prompt_tokens': 100, 'n_prompt_tokens_processed': 100,
+                                         'next_token': [{'n_decoded': 3}]}])
+        self.host.ingest('Inference', busy, 1)
+        tracker = self.ep.source
+        tracker.history.append(dict(slot=0, task=8, end=0.5, source='metrics', status='done'))
+        self.ep.recent = list(tracker.history)
+        self.host.ingest('Inference', dict(self.sample, slots_status=None, slots=None), 4)    # one read timed out
+        view = self.ep.view(4, True)
+        self.assertEqual([s['id'] for s in view['slots']], [0])
+        self.assertEqual([r['task'] for r in view['history']], [8])
+        self.host.ingest('Inference', busy, 7)
+        self.assertIs(self.ep.source, tracker)                       # no fresh tracker after a single miss
+        self.host.ingest('Inference', dict(busy, models=['other']), 10)   # another model: new tracker
+        self.assertIsNot(self.ep.source, tracker)
+        self.assertEqual([r['task'] for r in self.ep.view(10, True)['history']], [8])   # rows carried over
+        self.host.ingest('Inference', dict(busy, slots_status=401, slots=None), 11)
+        self.assertEqual(self.ep.view(11, True)['history'], [])        # access denied clears them
+
+    def test_recent_block_keeps_its_height(self):
+        self.host.ingest('Inference', self.sample, 10)
+        def block(recent):
+            self.ep.recent = recent
+            lines = [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(10), 140, 60)]
+            head = next(i for i, line in enumerate(lines) if line.lstrip().startswith('recent '))
+            slots = next(i for i, line in enumerate(lines) if line.lstrip().startswith('Slots '))
+            return head, slots
+        empty = block([])
+        one = block([dict(slot=0, task=1, end=9, source='metrics', status='done')])
+        self.assertEqual(empty, one)                                  # same height with and without a request
+        self.assertLess(empty[1], empty[0])                           # live slots above the history
+
+    def test_history_height_does_not_follow_the_window(self):
+        self.host.ingest('Inference', self.sample, 100)
+        self.ep.recent = [dict(slot=0, task=i, end=50+i, source='metrics', status='done') for i in range(1, 31)]
+        def rows(height):
+            lines = [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(100), 140, height)]
+            self.assertEqual(len(lines), height)
+            return sum(line.startswith('    done ') for line in lines)
+        self.assertEqual([rows(40), rows(70)], [deck.RECENT_ROWS] * 2)
+
+    def test_plain_start_opens_saved_overview(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(deck, '__file__', str(Path(tmp, 'inferdeck.py'))):
+            # A fresh checkout has no infrastructure.json: a plain start keeps to this computer.
+            self.assertIsNone(deck.parse_options([], saved_inventory=True).inventory)
+            Path(tmp, 'infrastructure.json').write_text(json.dumps(dict(local='LAPTOP', hosts=[])), encoding='utf-8')
+            self.assertIsNotNone(deck.parse_options([], saved_inventory=True).inventory)
+            self.assertIsNone(deck.parse_options(['--local'], saved_inventory=True).inventory)
+            self.assertIsNone(deck.parse_options(['--demo'], saved_inventory=True).inventory)
+        self.assertIsNone(deck.parse_options([]).inventory)
 
     def test_length_reported_by_loop_guard_and_model_alias(self):
         source = self.monitor.sources[0]
@@ -314,7 +373,7 @@ class InfrastructureTests(unittest.TestCase):
                 self.assertEqual((row['input'], row['cached'], row['new'], row['output']), (262144, 262140, 4, 128))
                 self.assertEqual((row['prefill_rate'], row['decode_rate']), (44.83, 28.01))
                 self.assertAlmostEqual(row['server_elapsed'], 4.627429, places=5)
-                self.assertFalse(self.ep.view(66, True)['history'])
+                self.assertEqual(len(self.ep.view(66, True)['history']), 1)    # kept until replaced
                 path.write_text(initial.replace("'true'", "'false'"))
                 self.assertTrue(probe.follow(path, 'new'))
                 self.assertIsNone(probe.sample(True)['kv_pool'])
@@ -368,7 +427,7 @@ class InfrastructureTests(unittest.TestCase):
         self.assertIn('AMD Radeon 8060S Graphics', plain)
         trend = next(line for line in plain.splitlines() if line.lstrip().startswith('last '))
         self.assertIn('GPU', trend)
-        rows = {line.split()[2]: line for line in plain.splitlines() if line.startswith('    done ')}
+        rows = {line.split()[3]: line for line in plain.splitlines() if line.startswith('    done ')}
         self.assertIn('(314.8)', rows['5'])
         self.assertIn('850.0', rows['4'])
         self.assertNotIn('(850.0)', rows['4'])

@@ -13,7 +13,7 @@ import time
 
 PROBE = Path(__file__).with_name('host_probe.py')
 STALE_SECONDS = 15
-RECENT_SECONDS = 60
+RECENT_KEEP = 6                 # finished requests kept across a replaced tracker (the overview lists six)
 TREND_LENGTH = 120              # one sample per second per host and series
 
 
@@ -183,20 +183,27 @@ class RemoteEndpoint:
         self.valid = False
         self.log_id = None
         self.recent = []
+        self.carried = []           # finished requests from before the tracker was last replaced
+        self.slots_at, self.last_slots = None, None
 
     def ingest(self, now, data):
         slots = isinstance(data.get('slots'), list)
         log_id = data.get('log_id')
         changed = log_id is not None and log_id != self.log_id
+        gap = self.slots_at is None or now - self.slots_at > STALE_SECONDS     # a single failed read is not a gap
         if (changed or (slots and (not self.valid or now - self.at > STALE_SECONDS
-                                   or data.get('models') != self.data.get('models')
-                                   or not isinstance(self.data.get('slots'), list)))):
+                                   or data.get('models') != self.data.get('models') or gap))):
+            # A fresh tracker for a new server or a long gap. Its finished requests stay listed until newer
+            # ones replace them; only the live slot state starts over.
+            kept = [r for r in self.recent + self.carried if r.get('end') is not None]
+            self.carried = sorted(kept, key=lambda r: r['end'], reverse=True)[:RECENT_KEEP]
             self.source = self.new_source()
             self.recent = []
         self.log_id = log_id
         self.data, self.at = data, now
         self.valid = True
         if slots:
+            self.slots_at, self.last_slots = now, data['slots']
             metrics = self.parse_metrics(data.get('metrics', ''))
             self.source.ingest(now, dict(slots=(200, data['slots'], None),
                                          metrics=(data.get('metrics_status'), metrics or None, None)))
@@ -209,7 +216,7 @@ class RemoteEndpoint:
         if slots or log_id:
             self.recent = list(self.source.history)
         if data.get('key_error') or any(data.get(k) in (401, 403) for k in ('model_status','health_status','slots_status','metrics_status')):
-            self.recent = []
+            self.recent, self.carried = [], []
 
     def view(self, now, connected):
         age = None if self.at is None else max(0, now - self.at)
@@ -220,10 +227,14 @@ class RemoteEndpoint:
         result = dict(name=self.config['name'], adapter=self.config['adapter'], port=self.config['port'], age=age, state=state,
                       models=self.data.get('models') if fresh else None, slots=None, rates={},
                       kv_pool=self.data.get('kv_pool') if fresh and self.data.get('health') == 'ok' else None,
-                      history=[r for r in self.recent if r.get('end') is not None and 0 <= now-r['end'] <= RECENT_SECONDS])
-        if fresh and isinstance(self.data.get('slots'), list):
+                      history=[r for r in self.recent + self.carried if r.get('end') is not None])
+        # A single /slots read that fails (a busy server can miss the 3 s timeout) keeps the last slot rows for up
+        # to STALE_SECONDS, so the block does not collapse and reappear; the state line names the gap.
+        recent_slots = self.slots_at is not None and 0 <= now - self.slots_at <= STALE_SECONDS
+        if fresh and (isinstance(self.data.get('slots'), list) or recent_slots):
             view = self.source.view(now)
-            observed = {s['id']: s.get('is_processing') for s in self.data['slots']}
+            current = self.data['slots'] if isinstance(self.data.get('slots'), list) else self.last_slots
+            observed = {s['id']: s.get('is_processing') for s in current}
             result['slots'] = [dict(s, phase=s['activity'], observed=observed.get(s['id'])) for s in view['slots']]
             if self.data.get('metrics'):
                 result['rates'] = view['recent_rates']

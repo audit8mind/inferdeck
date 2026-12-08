@@ -2948,14 +2948,18 @@ def host_led_rows(host, width, ghost):
     fields = []
     for ep in host['endpoints']:
         for slot in ep.get('slots') or []:
+            # Every slot keeps its field, so the layout does not move when a request starts or ends.
             phase = slot.get('activity') or slot.get('phase')
-            if not slot.get('observed', slot.get('running')) or phase not in ('prefill', 'decode'):
-                continue
-            colour = GREEN if phase == 'decode' else COLD_BLUE if hard_cold_prefill(slot) else YELLOW
-            glyph = led_number(slot.get(phase + '_rate'), colour, ghost)
+            busy = slot.get('observed', slot.get('running'))
             label = f':{ep["port"]}' if ep.get('port') else str(ep['name'])
+            if busy and phase in ('prefill', 'decode'):
+                colour = GREEN if phase == 'decode' else COLD_BLUE if hard_cold_prefill(slot) else YELLOW
+                glyph, caption = led_number(slot.get(phase + '_rate'), colour, ghost), phase.upper()
+            else:
+                glyph = led_number(None, GREY, ghost)
+                caption = 'IDLE' if busy is False else (phase or 'unknown').upper()
             fields.append([f'{line} {suffix}' for line, suffix in zip(glyph,
-                          [phase.upper(), '~tok/s', f'{label} slot {slot["id"]}'])])
+                          [caption, '~tok/s', f'{label} slot {slot["id"]}'])])
     # Reserve space for thermals, then add as many individual slot readouts as fit.
     left, right = [], []
     available = width - 3
@@ -2985,11 +2989,14 @@ def reserve_colour(value):
     return GREY if value is None else RED if value < RESERVE_ALARM else YELLOW if value < RESERVE_WARN else ''
 
 
-def recent_table_rows(recent, width):
+RECENT_ROWS = 6                     # finished requests per endpoint; the block keeps this height
+
+
+def recent_table_rows(recent, width, wall_offset=0.0):
     """Finished requests as an aligned table: header first, then one row per request (newest first). A terminal
     narrower than the header gets the two-line form instead."""
-    header = (f'    {"recent":<6} {"#":>2} {"req":>7} {"time":>8}  {"src":<7} {"in":>7} {"cached":>8} {"new":>7}'
-              f' {"prefill":>8} {"out":>7} {"decode":>7}  tok/s')
+    header = (f'    {"recent":<6} {"ended":>8} {"#":>2} {"req":>7} {"time":>8}  {"src":<7} {"in":>7} {"cached":>8}'
+              f' {"new":>7} {"prefill":>8} {"out":>7} {"decode":>7}  tok/s')
     rows = []
     for row in recent:
         status = {'limit': 'limit', 'length': 'length', 'truncated': 'trunc', 'done': 'done'}.get(row.get('status'), 'ended')
@@ -3018,8 +3025,9 @@ def recent_table_rows(recent, width):
             prefill = f"{GREY}{'(' + prefill + ')':>8}{RESET}"    # under one batch: start-up cost, not throughput
         else:
             prefill = f'{prefill:>8}'
-        line = (f'    {status:<6} {row["slot"]:>2} {tok(row["task"]):>7} {timing:>8}  {basis:<7} {tok(row.get("input")):>7}'
-                f' {cached} {new:>7} {prefill} {output:>7} {rate("decode"):>7}')
+        ended = clock(row['end'] + wall_offset) if row.get('end') is not None else '—'
+        line = (f'    {status:<6} {ended:>8} {row["slot"]:>2} {tok(row["task"]):>7} {timing:>8}  {basis:<7}'
+                f' {tok(row.get("input")):>7} {cached} {new:>7} {prefill} {output:>7} {rate("decode"):>7}')
         extras = []
         if row.get('engine_first_token_s') is not None:
             extras.append(f'engine 1st {duration(row["engine_first_token_s"])}')
@@ -3033,8 +3041,20 @@ def recent_table_rows(recent, width):
 
 
 def infrastructure_frame(snap, width, height, ui):
-    from infrastructure import STALE_SECONDS, RECENT_SECONDS
+    """The host overview. Every finished-request table has the same fixed height, whatever the window size."""
+    frame, _ = _infrastructure_lines(snap, width, height, ui, RECENT_ROWS)
+    # Drop complete three-line displays in short windows, leaving room for the endpoint states.
+    for group in dict.fromkeys(r[3] for r in reversed(frame.rows) if isinstance(r[3], tuple)):
+        if len(frame.rows) < height:
+            break
+        frame.rows = [r for r in frame.rows if r[3] != group]
+    return frame.lines(width, height, [f'{GREY}i local detail   p pause   q quit     — unavailable{RESET}'])
+
+
+def _infrastructure_lines(snap, width, height, ui, history_rows):
+    from infrastructure import STALE_SECONDS
     frame = Frame()
+    blocks = []
     def reading(value, unit='', digits=0):
         return '—' if value is None else f'{value:.{digits}f}{unit}'
 
@@ -3063,14 +3083,28 @@ def infrastructure_frame(snap, width, height, ui):
                              + (f' {colour}{100*share:.1f}%{RESET}' if share is not None else ''))
             else:
                 frame.add(3, f'    Shared KV pool  {tok(pool)} cells')
-        recent = sorted((r for r in history if r.get('end') is not None and
-                         0 <= snap['now']-r['end'] <= RECENT_SECONDS and r.get('status') not in ('lost', 'unseen')),
-                        key=lambda r: r['end'], reverse=True)[:6]
-        header, rows = recent_table_rows(recent, width) if recent else ('', [])
-        if recent and visible(header) <= width:
+        # Live state first, then the finished requests below it.
+        if slots is None:
+            frame.add(6, f'    {GREY}slots —   context —   rates —{RESET}')
+        else:
+            busy = [s for s in slots if s.get('observed', s.get('running')) is True]
+            count = len(busy) if all(s.get('observed') is not None for s in slots) else None
+            frame.add(3, f'    Slots {tok(count)} busy / {len(slots)}   Last server prefill {rate_text(rates.get("prompt"))}'
+                      f'   decode {rate_text(rates.get("gen"))} tok/s')
+            for slot in slots:
+                slot_rows(slot, pool)
+        # The last finished requests stay until newer ones replace them. The block keeps its height and fills
+        # with older requests as they accumulate.
+        recent = sorted((r for r in history if r.get('end') is not None and r.get('status') not in ('lost', 'unseen')),
+                        key=lambda r: r['end'], reverse=True)[:history_rows]
+        header, rows = recent_table_rows(recent, width, snap['wall_offset'])
+        if (recent or slots is not None) and visible(header) <= width:
+            blocks.append(label)
             frame.add(4.2, GREY + header + RESET, f'recent:{label}:title')   # dropped with the last of its rows
-            for index, text in enumerate(rows):
-                frame.add(4.2+index/10, text, f'recent:{label}')
+            for index in range(history_rows):
+                text = rows[index] if index < len(rows) else (
+                    f'    {GREY}no finished request since InferDeck started{RESET}' if index == 0 else '')
+                frame.add(4.2+index/100, text, f'recent:{label}')
             recent = []
         for index, row in enumerate(recent):
             source = row.get('source')
@@ -3106,14 +3140,8 @@ def infrastructure_frame(snap, width, height, ui):
             else:
                 frame.add(priority, f'{title}  {counts}')
                 frame.add(priority, '        '+rates_text)
-        if slots is None:
-            frame.add(6, f'    {GREY}slots —   context —   rates —{RESET}')
-            return
-        busy = [s for s in slots if s.get('observed', s.get('running')) is True]
-        count = len(busy) if all(s.get('observed') is not None for s in slots) else None
-        frame.add(3, f'    Slots {tok(count)} busy / {len(slots)}   Last server prefill {rate_text(rates.get("prompt"))}'
-                  f'   decode {rate_text(rates.get("gen"))} tok/s')
-        for slot in slots:
+
+    def slot_rows(slot, pool):
             observed = slot.get('observed', slot.get('running'))
             phase = 'unknown' if observed is None else slot.get('activity') or slot.get('phase') or 'unknown'
             assigned = phase == 'assigned'
@@ -3133,13 +3161,12 @@ def infrastructure_frame(snap, width, height, ui):
                 age_progress = slot.get('unchanged')
                 if age_progress is not None and (assigned or age_progress >= 3):
                     line += f'   no observed token progress {duration(age_progress)}'
-                frame.add(4, line + (f'   request {tok(task)}' if task is not None else ''))
-                if assigned:
-                    continue
-                line = (f'        prompt {tok(slot.get("input"))}   prefix {tok(slot.get("cached"))}'
-                        f'   fresh {tok(slot.get("processed"))}   ~prefill {rate_text(slot.get("prefill_rate"))}'
-                        f'   ~decode {rate_text(slot.get("decode_rate"))} tok/s')
-            frame.add(4 if observed else 7, line)
+                line += f'   request {tok(task)}' if task is not None else ''
+            frame.add(4, line)
+            # The detail row stays in every phase so that slots do not change height; idle values read as —.
+            frame.add(4, f'        prompt {tok(slot.get("input"))}   prefix {tok(slot.get("cached"))}'
+                         f'   fresh {tok(slot.get("processed"))}   ~prefill {rate_text(slot.get("prefill_rate"))}'
+                         f'   ~decode {rate_text(slot.get("decode_rate"))} tok/s')
 
     title = f'{BOLD}InferDeck{RESET}  Infrastructure   {clock(snap["now"] + snap["wall_offset"])}'
     if ui.get('paused'):
@@ -3148,9 +3175,8 @@ def infrastructure_frame(snap, width, height, ui):
     for host in snap['hosts']:
         age = host['age']
         status = host['state']
-        if age is not None:
-            sampled = ('stale ' if age > STALE_SECONDS else 'sampled ') + duration(age) + ' ago'
-            status = ' · '.join(filter(None, (status, sampled)))
+        if age is not None and age > STALE_SECONDS:      # only old readings are worth a note
+            status = ' · '.join(filter(None, (status, f'stale {duration(age)} ago')))
         title = '  /  '.join(filter(None, (host['name'], host['platform'])))
         frame.add(1, rule(title, width, CYAN, status))
         hw = host['hardware']
@@ -3169,15 +3195,13 @@ def infrastructure_frame(snap, width, height, ui):
                 ram += f'  {GREY}min{RESET} {reserve_colour(low[0])}{gib(low[0])}{RESET}'
             frame.add(3, f'  CPU {reading(hw.get("cpu"), "%")}{thermal_text}   {ram}')
         spark_width = 24 if width >= 140 else 16 if width >= 110 else 10
-        parts = []
-        util = trend.get('util') or []
-        if any(v is not None for v in util):
-            parts.append(f'GPU {spark(util, spark_width, CYAN, 100)} {reading(util[-1], "%")}')
-        for key, colour in (('decode', GREEN), ('prefill', YELLOW)):
-            values = trend.get(key) or []
-            if any(v for v in values):
-                parts.append(f'{key} {spark(values, spark_width, colour)} {rate_text(values[-1])} tok/s')
-        if parts and width >= 80:
+        if host['platform'] and width >= 80:            # always present, so the host block keeps its height
+            util = trend.get('util') or []
+            parts = [f'GPU {spark(util, spark_width, CYAN, 100)} {reading(util[-1] if util else None, "%"):>4}']
+            for key, colour in (('decode', GREEN), ('prefill', YELLOW)):
+                values = trend.get(key) or []
+                parts.append(f'{key} {spark(values, spark_width, colour)}'
+                             f' {rate_text(values[-1] if values else None):>6} tok/s')
             frame.add(3.5, f'  {GREY}last {spark_width} s{RESET}  ' + '   '.join(parts))
         for gpu in hw.get('gpus', []):
             device = gpu.get('name') or ('AMDGPU ' + gpu['device'] if 'device' in gpu else 'GPU')
@@ -3216,12 +3240,7 @@ def infrastructure_frame(snap, width, height, ui):
         for ep in host['endpoints']:
             endpoint(f'{ep["name"]} ({ep["adapter"]})', ep['state'], ', '.join(ep['models'] or []),
                      ep['slots'], ep['rates'], ep['history'], ep['kv_pool'], ep['age'], ep.get('model_file'))
-    # Drop complete three-line displays in short windows, leaving room for the endpoint states.
-    for group in dict.fromkeys(r[3] for r in reversed(frame.rows) if isinstance(r[3], tuple)):
-        if len(frame.rows) < height:
-            break
-        frame.rows = [r for r in frame.rows if r[3] != group]
-    return frame.lines(width, height, [f'{GREY}i local detail   p pause   q quit     — unavailable{RESET}'])
+    return frame, len(blocks)
 
 
 def render(snap, width, height, ui=None):
@@ -4032,15 +4051,19 @@ def parse_server_logs(values):
 
 
 def main(argv=None):
-    options = parse_options(argv)
+    options = parse_options(argv, saved_inventory=True)
     monitor = DemoMonitor(options) if options.demo else Monitor(options)
     (once if options.once else run)(monitor, options)
 
 
-def parse_options(argv=None):
+def parse_options(argv=None, saved_inventory=False):
+    """`saved_inventory` (set by main, not by tests): a plain start opens the host overview when an
+    infrastructure.json lies beside InferDeck, so `inferdeck` alone shows the configured hosts."""
     parser = argparse.ArgumentParser(prog='inferdeck', description=__doc__.split('\n\n')[0])
     parser.add_argument('--infrastructure', nargs='?', const='', metavar='FILE',
-                        help='open the host overview (uses infrastructure.json beside InferDeck if present)')
+                        help='open the host overview (uses infrastructure.json beside InferDeck if present; '
+                             'a plain start does the same when that file exists)')
+    parser.add_argument('--local', action='store_true', help='this computer only, even if infrastructure.json exists')
     parser.add_argument('--llamacpp-url', action='append', help='llama.cpp server base URL; repeatable '
                         '(default: http://127.0.0.1:8080, :8193 and :8194)')
     parser.add_argument('--ollama-url', action='append', help='Ollama base URL; repeatable (default http://127.0.0.1:11434)')
@@ -4073,6 +4096,12 @@ def parse_options(argv=None):
     parser.add_argument('--height', type=int, help='frame height (default: terminal height)')
     parser.add_argument('--version', action='version', version=f'InferDeck {VERSION}')
     options = parser.parse_args(argv)
+    saved = os.path.join(os.path.dirname(__file__), 'infrastructure.json')
+    if (saved_inventory and options.infrastructure is None and not (options.local or options.demo or options.once)
+            and os.path.isfile(saved)):
+        options.infrastructure = ''
+    if options.local:
+        options.infrastructure = None
     try:
         options.inventory = None
         if options.infrastructure is not None:
