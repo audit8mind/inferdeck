@@ -15,6 +15,7 @@ PROBE = Path(__file__).with_name('host_probe.py')
 STALE_SECONDS = 15
 RECENT_KEEP = 6                 # finished requests kept across a replaced tracker (the overview lists six)
 TREND_LENGTH = 120              # one sample per second per host and series
+PROCESS_ROWS = 2                # GPU process rows per host that reports processes; they keep their place
 
 
 def slot_rates(host):
@@ -45,6 +46,33 @@ class HostTrends:
 
     def clear(self):
         self.series, self.lows, self.last = {}, {}, {}
+        self.processes, self.more = {}, {}
+
+    def track_processes(self, name, current, now):
+        """Fixed rows of GPU processes: a process keeps its row while it runs, an ended one stays (with its end
+        time) until a new process needs the row. `current` is None while the host sends no list."""
+        rows = self.processes.setdefault(name, [None]*PROCESS_ROWS)
+        if current is None:
+            return
+        live = {p['pid']: p for p in current if p.get('activity') != 'last seen'}
+        for index, row in enumerate(rows):
+            if row is None:
+                continue
+            if row['pid'] in live:
+                rows[index] = dict(live.pop(row['pid']), ended=None)
+            elif row.get('ended') is None:
+                rows[index] = dict(row, ended=now)
+        waiting = sorted(live.values(), key=lambda p: (p.get('activity') != 'active', p['pid']))
+        for process in list(waiting):
+            free = [i for i, row in enumerate(rows) if row is None]
+            ended = sorted((i for i, row in enumerate(rows) if row is not None and row.get('ended') is not None),
+                           key=lambda i: rows[i]['ended'])
+            target = (free + ended or [None])[0]
+            if target is None:
+                break
+            rows[target] = dict(process, ended=None)
+            waiting.remove(process)
+        self.more[name] = len(waiting)
 
     def annotate(self, hosts, now):
         for host in hosts:
@@ -64,6 +92,10 @@ class HostTrends:
             if ram is not None and (low is None or ram < low[0]):
                 self.lows[name] = (ram, now)
             host['trend'] = dict({key: list(values) for key, values in series.items()}, ram_low=self.lows.get(name))
+            if 'gpu_processes' in hw or name in self.processes:      # Linux hosts report their GPU processes
+                self.track_processes(name, hw.get('gpu_processes'), now)
+                host['process_rows'] = list(self.processes[name])
+                host['process_more'] = self.more.get(name, 0)
 
 
 def inventory(path):
@@ -141,7 +173,7 @@ def direct_endpoint(server, processes):
     if age is not None and not fresh:
         models = []
     return dict(name=server['label'], port=server['port'], adapter=engine, models=models, state=state, age=age,
-                model_file=server.get('model_file') if models else None,
+                model_file=server.get('model_file'),         # kept while stale: the Weights row stays
                 slots=slots, rates=server.get('recent_rates', {}) if fresh and server.get('metrics_status') == 'ok' else {},
                 history=server.get('history', []), kv_pool=server.get('kv_pool') if fresh else None)
 
@@ -185,6 +217,7 @@ class RemoteEndpoint:
         self.recent = []
         self.carried = []           # finished requests from before the tracker was last replaced
         self.slots_at, self.last_slots = None, None
+        self.gone = False           # a discovered listener that has ended; its block stays until replaced
 
     def ingest(self, now, data):
         slots = isinstance(data.get('slots'), list)
@@ -217,12 +250,15 @@ class RemoteEndpoint:
             self.recent = list(self.source.history)
         if data.get('key_error') or any(data.get(k) in (401, 403) for k in ('model_status','health_status','slots_status','metrics_status')):
             self.recent, self.carried = [], []
+            self.slots_at, self.last_slots = None, None          # nothing from before is shown after a refusal
 
     def view(self, now, connected):
         age = None if self.at is None else max(0, now - self.at)
         state = endpoint_status(self.data, self.config['adapter'])
-        fresh = self.valid and connected and age is not None and age <= STALE_SECONDS
-        if not fresh:
+        fresh = self.valid and connected and age is not None and age <= STALE_SECONDS and not self.gone
+        if self.gone:
+            state = 'offline'
+        elif not fresh:
             state = 'stale' if age is not None else 'awaiting sample'
         result = dict(name=self.config['name'], adapter=self.config['adapter'], port=self.config['port'], age=age, state=state,
                       models=self.data.get('models') if fresh else None, slots=None, rates={},
@@ -238,6 +274,12 @@ class RemoteEndpoint:
             result['slots'] = [dict(s, phase=s['activity'], observed=observed.get(s['id'])) for s in view['slots']]
             if self.data.get('metrics'):
                 result['rates'] = view['recent_rates']
+        elif self.last_slots:
+            # Unreachable, stale or ended: keep the slot rows the endpoint last reported, without values, so the
+            # block and its LED fields keep their place.
+            phase = 'offline' if self.gone or state in ('API unreachable', 'stale') else 'no data'
+            result['slots'] = [dict(id=s['id'], n_ctx=s.get('n_ctx'), occupancy=None, observed=None, running=None,
+                                    phase=phase, activity=phase) for s in self.last_slots]
         return result
 
 
@@ -262,12 +304,22 @@ class RemoteHost:
                 self.discovery_available = data['available']
                 if self.discovery_available:
                     current = {tuple(key): config for key, config in data['listeners']}
-                    for key in list(self.endpoints):
-                        if isinstance(key, tuple) and key not in current:
-                            del self.endpoints[key]
+                    for key, endpoint in self.endpoints.items():
+                        if isinstance(key, tuple):
+                            endpoint.gone = key not in current
                     for key, config in current.items():
-                        if key not in self.endpoints:
-                            self.endpoints[key] = self.make_endpoint(config)
+                        if key in self.endpoints:
+                            continue
+                        # A new listener takes the block of one that ended, the same port first, so the blocks
+                        # below do not move. Only when none has ended does a block appear.
+                        gone = [k for k, e in self.endpoints.items() if isinstance(k, tuple) and e.gone]
+                        old = ([k for k in gone if k[0] == key[0]] + gone or [None])[0]
+                        endpoint = self.make_endpoint(config)
+                        if old is None:
+                            self.endpoints[key] = endpoint
+                        else:
+                            self.endpoints = {(key if k == old else k): (endpoint if k == old else e)
+                                              for k, e in self.endpoints.items()}
             else:
                 key = tuple(topic) if isinstance(topic, list) else topic
                 if key in self.endpoints:

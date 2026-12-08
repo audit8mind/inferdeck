@@ -139,8 +139,15 @@ class InfrastructureTests(unittest.TestCase):
         self.host.ingest(list(key), self.sample, 5)
         self.assertNotIn(key, self.host.endpoints)
         self.assertIsNone(self.host.endpoints[next(iter(next_targets))].view(5, True)['slots'])
-        register({}, 7)
-        self.assertEqual(list(self.host.endpoints), ['Inference'])
+        register({}, 7)                                               # the listener ends: its block stays
+        replacement = next(iter(next_targets))
+        self.assertEqual(list(self.host.endpoints), ['Inference', replacement])
+        self.assertEqual(self.host.endpoints[replacement].view(8, True)['state'], 'offline')
+        other = host_probe.inference_listeners(listing.replace(':1234', ':5678').replace('pid=91', 'pid=93'), {18194})
+        register(other, 9)                                            # a new server takes the ended block's place
+        self.assertEqual(list(self.host.endpoints), ['Inference', next(iter(other))])
+        register({**other, **next_targets}, 10)                       # two at once: a block is added at the end
+        self.assertEqual(list(self.host.endpoints), ['Inference', next(iter(other)), replacement])
 
     def test_finish_reason_and_observed_counts(self):
         self.host.ingest('Inference', self.sample, 10)
@@ -200,6 +207,50 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual([r['task'] for r in self.ep.view(10, True)['history']], [8])   # rows carried over
         self.host.ingest('Inference', dict(busy, slots_status=401, slots=None), 11)
         self.assertEqual(self.ep.view(11, True)['history'], [])        # access denied clears them
+
+    def test_gpu_process_rows_keep_their_place(self):
+        trends = infra.HostTrends()
+        def sample(processes, now):
+            host = dict(name='h', hardware=dict(gpu_processes=processes), endpoints=[])
+            trends.annotate([host], now)
+            return host
+        a = dict(pid=1, name='llama-server', activity='active')
+        b = dict(pid=2, name='llama-bench', activity='device open')
+        host = sample([a], 10)
+        self.assertEqual([r and r['pid'] for r in host['process_rows']], [1, None])
+        host = sample([a, b], 11)
+        self.assertEqual([r['pid'] for r in host['process_rows']], [1, 2])
+        host = sample([b, dict(a, activity='last seen', seen_ago=1)], 12)   # 1 ended; the probe's leftover ignored
+        self.assertEqual([(r['pid'], r['ended']) for r in host['process_rows']], [(1, 12), (2, None)])
+        host = sample([b], 30)                                        # an ended row stays without a timer
+        self.assertEqual(host['process_rows'][0]['ended'], 12)
+        c, d = dict(pid=3, name='gufo', activity='active'), dict(pid=4, name='x', activity='active')
+        host = sample([b, c, d], 31)                                  # 3 takes the ended row; 4 does not fit
+        self.assertEqual([r['pid'] for r in host['process_rows']], [3, 2])
+        self.assertEqual(host['process_more'], 1)
+        host = dict(name='h', hardware={}, endpoints=[])              # stale host: rows unchanged
+        trends.annotate([host], 32)
+        self.assertEqual([r['pid'] for r in host['process_rows']], [3, 2])
+        snap = dict(now=32.0, wall_offset=0.0, hosts=[dict(host, platform='Linux', state='connected', age=0)])
+        text = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(snap, 120, 20, {})))
+        self.assertIn('+1 more', text)
+        self.assertEqual(text.count('GPU process'), infra.PROCESS_ROWS)
+
+    def test_unreachable_endpoint_keeps_slot_rows_and_led(self):
+        slots = [dict(id=i, is_processing=False, n_ctx=32768) for i in range(2)]
+        self.host.ingest(None, dict(ram_total=8 * 2**30, gpus=[dict(temp=40)]), 1)
+        self.host.ingest('Inference', dict(self.sample, slots=slots), 1)
+        def lines(now):
+            self.host.ingest(None, dict(ram_total=8 * 2**30, gpus=[dict(temp=40)]), now)
+            return [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(now), 130, 60)]
+        before = lines(2)
+        self.host.ingest('Inference', dict(model_status=None, health_status=None, slots_status=None,
+                                           metrics_status=None, models=None), 30)
+        after = lines(31)
+        rows = lambda text: [i for i, line in enumerate(text) if line.lstrip().startswith(('#0 ', '#1 ', 'Slots ', 'recent '))]
+        self.assertEqual(rows(before), rows(after))
+        self.assertIn('offline', '\n'.join(after))
+        self.assertEqual(sum('OFFLINE' in line for line in after), 1)    # one LED caption row, both fields in it
 
     def test_recent_block_keeps_its_height(self):
         self.host.ingest('Inference', self.sample, 10)
@@ -271,7 +322,8 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual(self.ep.view(2, True)['state'], 'ready · metrics unavailable')
         self.assertIsNone(self.ep.view(2, True)['slots'][0]['occupancy'])
         self.assertEqual(self.host.view(20)['hardware'], {})
-        self.assertIsNone(self.ep.view(20, True)['slots'])
+        stale, = self.ep.view(20, True)['slots']                     # the row stays, without values
+        self.assertEqual((stale['id'], stale['phase'], stale['occupancy'], stale['n_ctx']), (0, 'offline', None, 4096))
         self.host.ingest('Inference', dict(self.sample, slots_status=401, slots=None), 21)
         self.assertEqual(self.ep.view(22, True)['state'], 'health OK · access denied (slots)')
         self.assertIsNone(self.ep.view(22, True)['slots'])

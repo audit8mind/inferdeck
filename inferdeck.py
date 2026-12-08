@@ -3143,7 +3143,9 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
 
     def slot_rows(slot, pool):
             observed = slot.get('observed', slot.get('running'))
-            phase = 'unknown' if observed is None else slot.get('activity') or slot.get('phase') or 'unknown'
+            phase = slot.get('activity') or slot.get('phase') or 'unknown'
+            if observed is None and phase not in ('offline', 'no data'):
+                phase = 'unknown'
             assigned = phase == 'assigned'
             used, n_ctx = slot.get('occupancy'), slot.get('n_ctx')
             if pool is None and n_ctx:
@@ -3223,14 +3225,21 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
                 frame.add(3, f'  {gtt_line}   {GREY}{vram}{RESET}')
             else:
                 frame.add(3, '  ' + vram + memory_bar(gpu.get('vram_used'), gpu.get('vram_total')) + '   ' + gtt_line)
-        for process in hw.get('gpu_processes', []):
+        process_rows = host.get('process_rows')
+        for index, process in enumerate(process_rows or []):
+            more = host.get('process_more') if index == len(process_rows)-1 else 0
+            more_text = f'   {GREY}+{more} more{RESET}' if more else ''
+            if process is None:
+                frame.add(3, f'  GPU process  {GREY}—{RESET}{more_text}')
+                continue
             name = ''.join(c for c in process['name'] if c.isprintable())
             file = ''.join(c for c in (process.get('model_arg') or '') if c.isprintable())
             suffix = f'   model arg {file}' if file else ''
-            activity = process['activity']
-            if activity == 'last seen':
-                activity += f' {process["seen_ago"]} s ago'
-            frame.add(3, f'  GPU process  {BOLD}{name}{RESET}  PID {process["pid"]}  {activity}{suffix}')
+            if process.get('ended') is not None:
+                activity = f'{GREY}ended {clock(process["ended"] + snap["wall_offset"])}{RESET}'
+            else:
+                activity = process['activity']
+            frame.add(3, f'  GPU process  {BOLD}{name}{RESET}  PID {process["pid"]}  {activity}{suffix}{more_text}')
         if host.get('discovery_available') is False:
             frame.add(3, f'  {YELLOW}Listener discovery unavailable{RESET}')
         if not host['endpoints']:
