@@ -26,7 +26,7 @@ import time
 import urllib.parse
 from ctypes import byref, c_double, c_int, c_longlong, c_size_t, c_uint, c_ulong, c_ulonglong, c_ushort, c_void_p, c_wchar_p, sizeof
 
-VERSION = '0.4.1'
+VERSION = '0.5.0'
 WINDOWS = sys.platform == 'win32'
 if WINDOWS:
     from ctypes import wintypes

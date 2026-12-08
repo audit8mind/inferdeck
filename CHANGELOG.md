@@ -1,0 +1,52 @@
+# Changelog
+
+## 0.5.0 — 2026-12-08
+
+Added
+
+- Host overview: this computer and Linux hosts reached over SSH, side by side. A read-only probe
+  (`host_probe.py`) is streamed over one SSH channel per host and runs in memory there; nothing is installed
+  on the host. Configured by a local `infrastructure.json` (ignored by Git); see
+  `infrastructure.example.json` and "Two hosts in four steps" in the README.
+- Per host: CPU, RAM with its low mark, AMDGPU load, temperature, power, VRAM and GTT (unified memory first on
+  APUs), a 16-second trend of GPU load and slot rates, and running GPU processes with their model argument
+  and, when their own PID listens on it, the endpoint port.
+- Endpoints on the host are found by their listeners (`llama-server`, Gufo, Ollama, NInfer) or configured
+  by port, with an optional bearer token file that stays on the host.
+- Gufo: slots and the container's request journal (`src journal`): exact input, cached, new and output tokens,
+  server time, first-token time, prefill and decode rates, cancellations.
+- Embedding servers (`llama-server --embedding`): compact slot rows and one `embed` row per input with tokens
+  and latency, from the server log or the service journal. Gufo image servers: finished images from the journal.
+- Strata: requests outside its slots get a fixed row; per-slot phase and rate from `live.slots`, so parallel
+  prefill and decode are visible slot by slot.
+- Engine profiles (optional): endpoints that replace each other share a place; the chosen one comes from
+  systemd user units, a switch in progress from a switcher's lock file and log when configured.
+- Options `--infrastructure [FILE]` and `--local`.
+
+Changed
+
+- The IPv6 listener table is read at the right offset, so servers listening only on IPv6 are found.
+
+For existing users
+
+- Nothing changes without an `infrastructure.json`: a plain start opens the local view as before, and all
+  earlier options keep their meaning. With the file beside the script a plain start opens the overview;
+  `--local` keeps to this computer.
+- Measured and estimated values stay apart: journal and log rows are the engine's own numbers; LED and
+  slot rates marked `~` are estimates from polling.
+
+## 0.4.1 — 2026-12-01
+
+Request state across readings, current errors.
+
+## 0.4.0 — 2026-12-01
+
+Engines, temperatures, PCIe.
+
+## 0.3.1 — 2026-11-22
+
+Retro LED digits for the token rate.
+
+## 0.3.0 — 2026-11-22
+
+First tagged release.

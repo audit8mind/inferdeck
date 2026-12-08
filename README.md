@@ -1,4 +1,4 @@
-# InferDeck 0.4.1
+# InferDeck 0.5.0
 
 A compact terminal monitor for local LLM inference on Windows: what the inference server is doing
 right now, how much of each prompt comes from the cache, how fast prefill and decode run, how full the
@@ -315,6 +315,10 @@ captures of llama.cpp b12588, llama.cpp b12651, NInfer 2026-11-25.3 and PolyStra
 layout checks at 100×25, 120×30, 160×40 and small sizes, and Windows API checks (skipped elsewhere).
 `test_infrastructure` covers the inventory, the SSH probe's parsers (listeners, GPU processes, engine logs,
 journals, profile state) and the overview's layout with fake hosts; it needs no SSH connection.
+
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
