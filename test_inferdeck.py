@@ -1003,6 +1003,18 @@ class WindowsApis(unittest.TestCase):
             self.assertLess(abs(info['created']-time.time()), 3600*24*30)
             self.assertGreater(system.own()['private'], 0)
 
+    def test_ipv6_only_listening_port_maps_to_this_process(self):
+        # MIB_TCP6ROW_OWNER_PID keeps dwLocalPort at offset 20 (after the 16-byte address and the scope id).
+        try:
+            listener = socket.socket(socket.AF_INET6)
+            listener.bind(('::1', 0))
+        except OSError as error:
+            self.skipTest(f'no IPv6 loopback: {error}')
+        with listener:
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.assertEqual(top.WindowsSystem().listening_pids().get(port), os.getpid())
+
     def test_gpu_memory_counters_return_numbers_when_available(self):
         try:
             counters = top.GpuMemoryCounters()

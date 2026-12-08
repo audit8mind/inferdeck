@@ -1536,7 +1536,10 @@ class WindowsSystem:
     def listening_pids(self):
         """{port: pid} for listening TCP sockets (IPv4 and IPv6)."""
         result = {}
-        for family, row_size, port_offset, pid_offset in ((socket.AF_INET, 24, 8, 20), (23, 56, 36, 52)):
+        # MIB_TCPROW_OWNER_PID: state, local addr, local port @8, remote addr, remote port, pid @20 (24 bytes).
+        # MIB_TCP6ROW_OWNER_PID: local addr[16], scope id, local port @20, remote addr[16], scope id, remote port,
+        # state, pid @52 (56 bytes).
+        for family, row_size, port_offset, pid_offset in ((socket.AF_INET, 24, 8, 20), (23, 56, 20, 52)):
             size = wintypes.DWORD(0)
             self.iphlpapi.GetExtendedTcpTable(None, byref(size), False, family, 3, 0)   # TCP_TABLE_OWNER_PID_LISTENER
             if not size.value:
