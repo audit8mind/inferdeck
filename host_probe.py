@@ -118,6 +118,33 @@ def cpu_thermal(hwmon=Path('/sys/class/hwmon')):
     return max(sensors, key=lambda s: s['temp'], default={})
 
 
+_GPU_NAMES = {}
+
+
+def amdgpu_name(dev, table=Path('/usr/share/libdrm/amdgpu.ids')):
+    """Marketing name from libdrm's device table by PCI device id and revision, as amdgpu_top shows it."""
+    key = str(dev)
+    if key not in _GPU_NAMES:
+        name = None
+        try:
+            device = int((dev / 'device').read_text(), 16)
+            revision = int((dev / 'revision').read_text(), 16)
+            for line in table.read_text().splitlines():
+                parts = [part.strip() for part in line.split(',', 2)]
+                if len(parts) != 3 or line.startswith('#'):
+                    continue
+                try:
+                    if int(parts[0], 16) == device and int(parts[1], 16) == revision:
+                        name = parts[2]
+                        break
+                except ValueError:
+                    continue
+        except (OSError, ValueError):
+            pass
+        _GPU_NAMES[key] = name
+    return _GPU_NAMES[key]
+
+
 def hardware(previous, include_gpu=True):
     mem = {}
     for line in Path('/proc/meminfo').read_text().splitlines():
@@ -140,6 +167,9 @@ def hardware(previous, include_gpu=True):
         gpu = {key: number(dev / ('mem_info_' + key)) for key in
                ('vram_total', 'vram_used', 'gtt_total', 'gtt_used')}
         gpu.update(device=dev.resolve().name, util=number(dev / 'gpu_busy_percent'))
+        name = amdgpu_name(dev)
+        if name:
+            gpu['name'] = name
         for sensor in (dev / 'hwmon').glob('hwmon*'):
             gpu['temp'] = number(sensor / 'temp1_input', 1000)
             watts = number(sensor / 'power1_average', 1000000)

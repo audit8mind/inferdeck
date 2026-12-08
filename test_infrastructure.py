@@ -1,3 +1,4 @@
+import collections
 import json
 import http.server
 from pathlib import Path
@@ -95,7 +96,7 @@ class InfrastructureTests(unittest.TestCase):
         rows = deck.host_led_rows(host, 120, False)
         self.assertEqual(len(rows), 3)
         self.assertIn('DECODE', rows[0])
-        self.assertIn('9001 #1', rows[2])
+        self.assertIn(':9001 slot 1', rows[2])
         self.assertIn('GPU', rows[0])
         self.assertNotIn('CPU', rows[0])
         for width in (80, 120, 160):
@@ -145,9 +146,18 @@ class InfrastructureTests(unittest.TestCase):
             dict(slot=1, task=2, end=9, source='slots', status='done', input=None, new=0, output=0),
             dict(slot=2, task=3, end=8, source='slots', status='done', new=4, output=35),
         ]
-        frame = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(11), 150, 35)))
+        snap = self.monitor.snapshot(11)
+        rows = {line.split()[2]: line.split() for line in
+                deck.ANSI.sub('', '\n'.join(deck.render(snap, 150, 35))).splitlines()
+                if line.startswith('    ') and len(line.split()) > 2 and line.split()[0] in ('limit', 'done')}
+        self.assertEqual(rows['1'][0], 'limit')
+        self.assertIn("6'144", rows['1'])
+        self.assertIn('engine', rows['1'])
+        self.assertEqual((rows['2'][4], rows['2'][-3], rows['2'][-1]), ('poll', '—', '—'))   # new, out, decode unknown
+        self.assertIn('≥35', rows['3'])
+        narrow = deck.ANSI.sub('', '\n'.join(deck.render(snap, 90, 35)))     # two-line form below the table width
         for expected in ('Token limit', "out 6'144", 'engine 1st', 'fresh —', 'out —', 'out ≥35'):
-            self.assertIn(expected, frame)
+            self.assertIn(expected, narrow)
 
     def test_overview_shows_six_recent_completions_and_highlights_model(self):
         self.host.ingest('Inference', self.sample, 100)
@@ -160,8 +170,9 @@ class InfrastructureTests(unittest.TestCase):
         plain = deck.ANSI.sub('', frame)
         endpoint = next(line for line in plain.splitlines() if 'example' in line)
         self.assertNotIn(' ago', endpoint)
-        self.assertEqual([int(line.split(' req ')[1].split()[0]) for line in plain.splitlines()
-                          if 'Done #0 req ' in line], [7, 6, 5, 4, 3, 2])
+        self.assertEqual([int(line.split()[2]) for line in plain.splitlines()
+                          if line.startswith('    done ')], [7, 6, 5, 4, 3, 2])
+        self.assertEqual(sum(line.lstrip().startswith('recent ') for line in plain.splitlines()), 1)
 
     def test_length_reported_by_loop_guard_and_model_alias(self):
         source = self.monitor.sources[0]
@@ -173,9 +184,11 @@ class InfrastructureTests(unittest.TestCase):
         row, = source.history
         self.assertEqual((row['status'], row['repeat_coverage']), ('length', .254))
         frame = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(10), 150, 35)))
-        for expected in ('example-model', 'Weights  Bonsai-IQ2_XXS.gguf', 'Ended (length)', 'repeat 25.4%'):
+        for expected in ('example-model', 'Weights  Bonsai-IQ2_XXS.gguf', 'repeat 25.4%'):
             self.assertIn(expected, frame)
-        self.assertNotIn('Token limit', frame)
+        row = next(line for line in frame.splitlines() if 'repeat 25.4%' in line)
+        self.assertEqual(row.split()[0], 'length')
+        self.assertNotIn('limit', row)
 
     def test_process_replacement_rechecks_adapter_and_readiness(self):
         monitor = deck.Monitor(deck.parse_options([]))
@@ -307,6 +320,87 @@ class InfrastructureTests(unittest.TestCase):
                 self.assertIsNone(probe.sample(True)['kv_pool'])
             finally:
                 probe.close()
+
+    def test_host_trends_sample_once_per_second_and_keep_ram_low(self):
+        trends = infra.HostTrends(length=3)
+        def host(util, ram, slots):
+            return dict(name='h', hardware=dict(gpus=[dict(util=util)], ram_available=ram),
+                        endpoints=[dict(slots=slots)])
+        busy = [dict(id=0, observed=True, activity='decode', decode_rate=40.0),
+                dict(id=1, observed=True, activity='decode', decode_rate=30.0),
+                dict(id=2, observed=True, activity='prefill', prefill_rate=800.0),
+                dict(id=3, observed=False, activity='idle', decode_rate=99.0)]
+        hosts = [host(50, 9, busy)]
+        trends.annotate(hosts, 10)
+        self.assertEqual((hosts[0]['trend']['decode'], hosts[0]['trend']['prefill']), ([70.0], [800.0]))
+        trends.annotate([host(60, 5, busy)], 10.5)                 # same second: no new sample, but a new low
+        hosts = [host(70, 7, None)]                                # no slot data: a gap, not zero
+        trends.annotate(hosts, 11)
+        trend = hosts[0]['trend']
+        self.assertEqual((trend['util'], trend['decode'], trend['ram_low']), ([50, 70], [70.0, None], (5, 10.5)))
+        for t in (12, 13):
+            trends.annotate([host(80, 8, [dict(id=0, observed=False, activity='idle')])], t)   # idle: zero
+        self.assertEqual(trends.series['h']['util'], collections.deque([70, 80, 80], maxlen=3))
+        self.assertEqual(trends.series['h']['decode'][-1], 0.0)
+        trends.clear()
+        self.assertEqual((trends.series, trends.lows), ({}, {}))
+
+    def test_overview_shows_slot_budget_reserve_trend_and_tiny_prefill(self):
+        ram = 3.5 * 2**30
+        hw = dict(ram_total=60 * 2**30, ram_available=int(ram), cpu=5.0,
+                  gpus=[dict(name='AMD Radeon 8060S Graphics', util=90, temp=61, watts=80.0,
+                             gtt_used=20 * 2**30, gtt_total=56 * 2**30, vram_used=2 * 2**30, vram_total=2 * 2**30)])
+        slot = dict(id=0, id_task=7, is_processing=True, n_ctx=32768, n_prompt_tokens=8192,
+                    n_prompt_tokens_processed=100, n_prompt_tokens_cache=0, next_token=[{'n_decoded': 4}])
+        for t in range(4):
+            self.host.ingest(None, hw, t)
+            self.host.ingest('Inference', dict(self.sample, slots=[slot]), t)
+            self.monitor.snapshot(t)
+        self.ep.recent = [dict(slot=0, task=5, end=3, source='metrics', status='done', input=102, cached=0, new=102,
+                               output=60, output_exact=True, prefill_rate=314.8, prefill_exact=True, decode_rate=70.0),
+                          dict(slot=0, task=4, end=2, source='metrics', status='done', input=20000, cached=16000,
+                               new=4000, output=60, output_exact=True, prefill_rate=850.0, prefill_exact=True)]
+        frame = '\n'.join(deck.render(self.monitor.snapshot(3), 130, 45))
+        plain = deck.ANSI.sub('', frame)
+        self.assertIn("8'192 / 32'768 25.0%", plain)
+        self.assertIn(deck.YELLOW + '3.5', frame)                    # below the 4 GiB reserve
+        self.assertIn('min 3.5', plain)
+        self.assertIn('AMD Radeon 8060S Graphics', plain)
+        trend = next(line for line in plain.splitlines() if line.lstrip().startswith('last '))
+        self.assertIn('GPU', trend)
+        rows = {line.split()[2]: line for line in plain.splitlines() if line.startswith('    done ')}
+        self.assertIn('(314.8)', rows['5'])
+        self.assertIn('850.0', rows['4'])
+        self.assertNotIn('(850.0)', rows['4'])
+        self.assertIn(' 0.0% C', rows['5'])
+        self.assertIn('80.0% M', rows['4'])
+
+    def test_overview_power_from_nvml_and_layout(self):
+        host = dict(name='LOCAL', platform='Windows', state='', age=0.5, unified_memory=False, endpoints=[],
+                    hardware=dict(ram_total=32 * 2**30, ram_available=1 * 2**30,
+                                  gpus=[dict(name='NVIDIA test GPU', util=9, temperature=50, power=47.8,
+                                             vram_used=7 * 2**30, vram_total=8 * 2**30)]))
+        snap = dict(now=100.0, wall_offset=0.0, hosts=[host])
+        for width in (80, 100, 120, 160):
+            lines = deck.infrastructure_frame(snap, width, 20, {})
+            self.assertEqual([deck.visible(line) for line in lines], [width] * 20)
+        frame = '\n'.join(deck.infrastructure_frame(snap, 120, 20, {}))
+        self.assertIn('power 47.8 W', deck.ANSI.sub('', frame))
+        self.assertIn(deck.RED + '1.0', frame)                       # below the 2 GiB alarm level
+
+    def test_amdgpu_name_from_libdrm_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = Path(tmp, 'device')
+            dev.mkdir()
+            (dev / 'device').write_text('0x1586\n')
+            (dev / 'revision').write_text('0xc1\n')
+            table = Path(tmp, 'amdgpu.ids')
+            table.write_text('# comment\n1.0.0\n1586,\tC2,\tAMD Radeon 8050S Graphics\n'
+                             '1586,\tC1,\tAMD Radeon 8060S Graphics\n')
+            self.assertEqual(host_probe.amdgpu_name(dev, table), 'AMD Radeon 8060S Graphics')
+            other = Path(tmp, 'other')
+            other.mkdir()
+            self.assertIsNone(host_probe.amdgpu_name(other, table))
 
     def test_real_http_auth_and_model_only_capability(self):
         requests = []

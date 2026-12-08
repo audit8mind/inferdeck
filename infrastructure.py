@@ -1,5 +1,6 @@
 """Host inventory and SSH transport for InferDeck's optional infrastructure view."""
 import base64
+import collections
 import json
 from pathlib import Path
 import platform
@@ -13,6 +14,56 @@ import time
 PROBE = Path(__file__).with_name('host_probe.py')
 STALE_SECONDS = 15
 RECENT_SECONDS = 60
+TREND_LENGTH = 120              # one sample per second per host and series
+
+
+def slot_rates(host):
+    """Summed live decode and prefill rates of the host's busy slots. (None, None) when no endpoint reports
+    slots, so a host without slot data draws gaps rather than an idle zero."""
+    decode = prefill = None
+    for ep in host.get('endpoints', []):
+        for slot in ep.get('slots') or []:
+            if decode is None:
+                decode = prefill = 0.0
+            if not slot.get('observed', slot.get('running')):
+                continue
+            phase = slot.get('activity') or slot.get('phase')
+            if phase == 'decode' and slot.get('decode_rate') is not None:
+                decode += slot['decode_rate']
+            elif phase == 'prefill' and slot.get('prefill_rate') is not None:
+                prefill += slot['prefill_rate']
+    return decode, prefill
+
+
+class HostTrends:
+    """Per-host history for the overview: GPU load and summed slot rates once per second, and the lowest
+    available RAM since start. Host views are rebuilt for every frame; this keeps what must outlive one frame."""
+
+    def __init__(self, length=TREND_LENGTH):
+        self.length = length
+        self.clear()
+
+    def clear(self):
+        self.series, self.lows, self.last = {}, {}, {}
+
+    def annotate(self, hosts, now):
+        for host in hosts:
+            name = host['name']
+            hw = host.get('hardware') or {}
+            gpus = hw.get('gpus') or []
+            util = gpus[0].get('util') if gpus else None
+            decode, prefill = slot_rates(host)
+            series = self.series.setdefault(name, {key: collections.deque(maxlen=self.length)
+                                                   for key in ('util', 'decode', 'prefill')})
+            if now - self.last.get(name, float('-inf')) >= 1:
+                self.last[name] = now
+                for key, value in (('util', util), ('decode', decode), ('prefill', prefill)):
+                    series[key].append(value)
+            ram = hw.get('ram_available')
+            low = self.lows.get(name)
+            if ram is not None and (low is None or ram < low[0]):
+                self.lows[name] = (ram, now)
+            host['trend'] = dict({key: list(values) for key, values in series.items()}, ram_low=self.lows.get(name))
 
 
 def inventory(path):

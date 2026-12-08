@@ -1926,6 +1926,10 @@ class Monitor:
             self.hosts = [RemoteHost(host, LlamaCppSource, parse_prometheus, not options.no_discover, not options.no_server_log)
                           for host in self.inventory['hosts']]
         self.host_name = self.inventory['local'] if self.inventory else socket.gethostname()
+        self.host_trends = None
+        if self.overview_available:
+            from infrastructure import HostTrends
+            self.host_trends = HostTrends()
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.threads = []
@@ -2436,6 +2440,7 @@ class Monitor:
             if self.overview_available:
                 from infrastructure import direct_hosts
                 snap['hosts'] = direct_hosts(self.host_name, snap) + [host.view(now) for host in self.hosts]
+                self.host_trends.annotate(snap['hosts'], now)
             return snap
 
     def wall_offset(self):
@@ -2448,6 +2453,8 @@ class Monitor:
             self.above_warn.clear()
             self.util_series.clear()
             self.cpu_series.clear()
+            if self.host_trends is not None:
+                self.host_trends.clear()
             for source in self.sources:
                 if isinstance(source, LlamaCppSource):
                     source.gen_series.clear()
@@ -2946,9 +2953,9 @@ def host_led_rows(host, width, ghost):
                 continue
             colour = GREEN if phase == 'decode' else COLD_BLUE if hard_cold_prefill(slot) else YELLOW
             glyph = led_number(slot.get(phase + '_rate'), colour, ghost)
-            label = str(ep.get('port') or ep['name'])
+            label = f':{ep["port"]}' if ep.get('port') else str(ep['name'])
             fields.append([f'{line} {suffix}' for line, suffix in zip(glyph,
-                          [phase.upper(), '~tok/s', f'{label} #{slot["id"]}'])])
+                          [phase.upper(), '~tok/s', f'{label} slot {slot["id"]}'])])
     # Reserve space for thermals, then add as many individual slot readouts as fit.
     left, right = [], []
     available = width - 3
@@ -2966,6 +2973,63 @@ def host_led_rows(host, width, ghost):
         temps = '   '.join(fit(field[i], size) for field, size in right)
         rows.append(fit(rates, width - visible(temps) - 1) + temps + ' ')
     return rows
+
+
+# Available RAM below which the overview colours a host. On a unified-memory host the GPU allocates from the same
+# RAM, so this is also what a growing context can still take before the system starts to swap or kill processes.
+RESERVE_WARN = 4*GIB
+RESERVE_ALARM = 2*GIB
+
+
+def reserve_colour(value):
+    return GREY if value is None else RED if value < RESERVE_ALARM else YELLOW if value < RESERVE_WARN else ''
+
+
+def recent_table_rows(recent, width):
+    """Finished requests as an aligned table: header first, then one row per request (newest first). A terminal
+    narrower than the header gets the two-line form instead."""
+    header = (f'    {"recent":<6} {"#":>2} {"req":>7} {"time":>8}  {"src":<7} {"in":>7} {"cached":>8} {"new":>7}'
+              f' {"prefill":>8} {"out":>7} {"decode":>7}  tok/s')
+    rows = []
+    for row in recent:
+        status = {'limit': 'limit', 'length': 'length', 'truncated': 'trunc', 'done': 'done'}.get(row.get('status'), 'ended')
+        source = row.get('source')
+        basis = 'log' if source == 'log' else 'poll' if source == 'slots' else str(source)
+        if row.get('server_elapsed') is not None:
+            timing = duration(row['server_elapsed'])
+        elif row.get('observed_span') is not None:
+            timing = '~' + duration(row['observed_span'])
+        else:
+            timing = '—'
+        share = percent(row.get('cached'), row.get('input'))
+        kind = row_prefill_kind(row)
+        cached = f"{'—' if share is None else f'{share:.1f}%':>6} {PREFILL_KIND_STYLE[kind]}{kind}{RESET}"
+        new, output = tok(row.get('new')), tok(row.get('output'))
+        if source == 'slots' and row.get('input') is None:
+            new = ('≥' + new) if row.get('new') else '—'
+        if not row.get('output_exact'):
+            output = ('≥' + output) if row.get('output') else '—'
+
+        def rate(kind_):
+            value = row.get(kind_ + '_rate')
+            return ('~' if value is not None and not row.get(kind_ + '_exact') else '') + rate_text(value)
+        prefill = rate('prefill')
+        if row.get('prefill_rate') is not None and (row.get('new') or 0) < TINY_PREFILL:
+            prefill = f"{GREY}{'(' + prefill + ')':>8}{RESET}"    # under one batch: start-up cost, not throughput
+        else:
+            prefill = f'{prefill:>8}'
+        line = (f'    {status:<6} {row["slot"]:>2} {tok(row["task"]):>7} {timing:>8}  {basis:<7} {tok(row.get("input")):>7}'
+                f' {cached} {new:>7} {prefill} {output:>7} {rate("decode"):>7}')
+        extras = []
+        if row.get('engine_first_token_s') is not None:
+            extras.append(f'engine 1st {duration(row["engine_first_token_s"])}')
+        if row.get('repeat_coverage') is not None:
+            extras.append(f'repeat {row["repeat_coverage"]:.1%}')
+        for extra in extras:
+            if visible(line) + len(extra) + 2 <= width:
+                line += '  ' + extra
+        rows.append(line)
+    return header, rows
 
 
 def infrastructure_frame(snap, width, height, ui):
@@ -2989,10 +3053,25 @@ def infrastructure_frame(snap, width, height, ui):
             filename = ''.join(c for c in model_file if c.isprintable())
             frame.add(3, f'    Weights  {filename}')
         if pool is not None:
-            frame.add(3, f'    Shared KV pool  {tok(pool)} cells')
+            # With a unified KV cache every slot reports the whole pool as its n_ctx; the slots share it.
+            held = [s.get('occupancy') for s in slots or []]
+            if held and all(h is not None for h in held):
+                share = sum(held)/pool if pool else None
+                colour = level(None if share is None else 100*share, 75, 90)
+                fill = f'{bar(share, 12, colour)} ' if width >= 100 and share is not None else ''
+                frame.add(3, f'    Shared KV pool  {fill}{tok(pool)} cells   slots hold {tok(sum(held))}'
+                             + (f' {colour}{100*share:.1f}%{RESET}' if share is not None else ''))
+            else:
+                frame.add(3, f'    Shared KV pool  {tok(pool)} cells')
         recent = sorted((r for r in history if r.get('end') is not None and
                          0 <= snap['now']-r['end'] <= RECENT_SECONDS and r.get('status') not in ('lost', 'unseen')),
                         key=lambda r: r['end'], reverse=True)[:6]
+        header, rows = recent_table_rows(recent, width) if recent else ('', [])
+        if recent and visible(header) <= width:
+            frame.add(4.2, GREY + header + RESET, f'recent:{label}:title')   # dropped with the last of its rows
+            for index, text in enumerate(rows):
+                frame.add(4.2+index/10, text, f'recent:{label}')
+            recent = []
         for index, row in enumerate(recent):
             source = row.get('source')
             elapsed = row.get('server_elapsed')
@@ -3012,7 +3091,10 @@ def infrastructure_frame(snap, width, height, ui):
             def history_rate(kind):
                 value = row.get(kind + '_rate')
                 prefix = '~' if value is not None and not row.get(kind + '_exact') else ''
-                return prefix + rate_text(value)
+                text = prefix + rate_text(value)
+                if kind == 'prefill' and value is not None and (row.get('new') or 0) < TINY_PREFILL:
+                    text = f'({text})'          # under one batch: start-up cost, not throughput
+                return text
             rates_text = (f'fresh {fresh} @ {history_rate("prefill")}'
                           f'  out {output} @ {history_rate("decode")} t/s')
             if row.get('engine_first_token_s') is not None:
@@ -3035,7 +3117,17 @@ def infrastructure_frame(snap, width, height, ui):
             observed = slot.get('observed', slot.get('running'))
             phase = 'unknown' if observed is None else slot.get('activity') or slot.get('phase') or 'unknown'
             assigned = phase == 'assigned'
-            line = f'    #{slot["id"]}  {phase:<9}  context {tok(slot.get("occupancy"))} tokens'
+            used, n_ctx = slot.get('occupancy'), slot.get('n_ctx')
+            if pool is None and n_ctx:
+                share = None if used is None else used/n_ctx
+                colour = level(None if share is None else 100*share, 75, 90)
+                fill = f'{bar(share, 12, colour)} ' if width >= 100 and share is not None else ''
+                context = f'context {fill}{tok(used)} / {tok(n_ctx)}'
+                if share is not None:
+                    context += f' {colour}{100*share:.1f}%{RESET}'
+            else:
+                context = f'context {tok(used)} tokens'
+            line = f'    #{slot["id"]}  {phase:<9}  {context}'
             if observed:
                 task = slot.get('task')
                 age_progress = slot.get('unchanged')
@@ -3065,18 +3157,36 @@ def infrastructure_frame(snap, width, height, ui):
         if width >= 80 and height >= 24:
             for row in host_led_rows(host, width, not ui.get('plain')):
                 frame.add(3, row, ('host-led', host['name']))
+        trend = host.get('trend') or {}
         if host['platform']:
             cpu_temp = hw.get('cpu_thermal', {}).get('temp')
             thermal_text = f'  {cpu_temp:.0f}°C' if cpu_temp is not None else ''
-            frame.add(3, f'  CPU {reading(hw.get("cpu"), "%")}{thermal_text}   RAM available {gib(hw.get("ram_available"))}'
-                      f' / {gib(hw.get("ram_total"))} GiB')
+            available = hw.get('ram_available')
+            ram = (f'RAM available {reserve_colour(available)}{gib(available)}{RESET}'
+                   f' / {gib(hw.get("ram_total"))} GiB')
+            low = trend.get('ram_low')
+            if low is not None and width >= 80:
+                ram += f'  {GREY}min{RESET} {reserve_colour(low[0])}{gib(low[0])}{RESET}'
+            frame.add(3, f'  CPU {reading(hw.get("cpu"), "%")}{thermal_text}   {ram}')
+        spark_width = 24 if width >= 140 else 16 if width >= 110 else 10
+        parts = []
+        util = trend.get('util') or []
+        if any(v is not None for v in util):
+            parts.append(f'GPU {spark(util, spark_width, CYAN, 100)} {reading(util[-1], "%")}')
+        for key, colour in (('decode', GREEN), ('prefill', YELLOW)):
+            values = trend.get(key) or []
+            if any(v for v in values):
+                parts.append(f'{key} {spark(values, spark_width, colour)} {rate_text(values[-1])} tok/s')
+        if parts and width >= 80:
+            frame.add(3.5, f'  {GREY}last {spark_width} s{RESET}  ' + '   '.join(parts))
         for gpu in hw.get('gpus', []):
             device = gpu.get('name') or ('AMDGPU ' + gpu['device'] if 'device' in gpu else 'GPU')
             gpu_line = (f'  {device}   {reading(gpu.get("util"), "%")}   '
                         f'{reading(gpu.get("temp", gpu.get("temperature")), "°C")}')
-            if gpu.get('watts') is not None:
+            watts = gpu['watts'] if gpu.get('watts') is not None else gpu.get('power')    # Linux probe / NVML
+            if watts is not None:
                 power_label = 'SoC' if host.get('unified_memory') else 'power'
-                gpu_line += f'   {power_label} {reading(gpu["watts"], " W", 1)}'
+                gpu_line += f'   {power_label} {reading(watts, " W", 1)}'
             vram = f'VRAM {gib(gpu.get("vram_used"))} / {gib(gpu.get("vram_total"))} GiB'
             if 'gtt_total' not in gpu:
                 frame.add(3, gpu_line + '   ' + vram + memory_bar(gpu.get('vram_used'), gpu.get('vram_total')))
