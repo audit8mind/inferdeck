@@ -1,9 +1,20 @@
-# InferDeck 0.5.0
+# InferDeck 0.6.0
 
-A compact terminal monitor for local LLM inference on Windows: what the inference server is doing
+A compact terminal monitor for local LLM inference on Linux and Windows: what the inference server is doing
 right now, how much of each prompt comes from the cache, how fast prefill and decode run, how full the
-context is, and how hot the GPU and the CPU are while they share the work. The local view runs
-from one Python file. Both views use the standard library.
+context is, and how hot the GPU and the CPU are while they share the work. It needs only Python's standard
+library.
+
+![InferDeck 0.6.0 on Linux, host overview at 120 × 30 for the computer it runs on: four requests decoding at once at 35 to 41 tok/s each on a four-slot Gufo server, AMD GPU at 97 %, 61 °C and 85 W, and three finished requests from Gufo's journal with their cached share](evidence/frames/inferdeck-0.6.0-linux-four-requests-120x30.svg)
+
+*Four requests decoding in parallel on Strix Halo. Each green readout shows the estimated decode rate for one slot
+in tokens per second. Synthetic example based on measurements from a real run.*
+
+```
+python3 inferdeck.py              # Linux: the overview for this computer, no inventory and no SSH
+```
+
+On Windows:
 
 ```
 inferdeck                         # or: python inferdeck.py
@@ -19,6 +30,28 @@ port has to be given.
 
 Keys: `q` quit · `p` pause the display · `h` recent requests on/off · `e` events on/off ·
 `r` reset peaks and graphs · `+`/`-` slot poll interval · `?` help.
+
+### On Linux
+
+```
+git clone https://github.com/audit8mind/inferdeck
+cd inferdeck
+python3 inferdeck.py
+```
+
+On Linux a plain start opens the host overview for this computer. It needs no inventory and no SSH: InferDeck
+starts its probe (`host_probe.py`, the one it runs on SSH hosts) directly and reads its output. Running
+`llama-server`, Gufo, Ollama and NInfer listeners are found by their process; Gufo requests appear as
+`src journal` rows when the user may read the container's journal; CPU, RAM and AMD GPU readings (load,
+temperature, power, VRAM, GTT, GPU processes) come from `/proc` and sysfs. With an `infrastructure.json` this
+computer comes first, once, followed by the SSH hosts; `--local` leaves those out. `q` ends the probe and the
+journal followers it started. `i` switches to the detail view, which is built for Windows and shows less here.
+See "Requirements and limits" for what the probe needs.
+
+The frame at the top is drawn from a synthetic probe stream (`probes/overview_frames.py`). Its figures follow
+what a 64 GB Strix Halo computer with Gufo measured: four requests at once about 38 tok/s each; in the recent
+table, one request alone about 100 tok/s, the first token after 2.0 s for 5.9K new tokens and after 0.3 s for
+a follow-up that reuses its prefix.
 
 ## Host overview
 
@@ -36,7 +69,7 @@ Keys: `q` quit · `p` pause the display · `h` recent requests on/off · `e` eve
 4. `python inferdeck.py` now opens the overview with this computer and the host. `i` switches to the
    local detail view; `--local` starts without the inventory.
 
-An ordinary start registers the current computer and opens the detail view. Press
+On Windows an ordinary start registers the current computer and opens the detail view. Press
 `i` for its overview. This needs no inventory, SSH connection or remote service.
 When an `infrastructure.json` lies beside the script, an ordinary start loads it and
 opens the overview instead; `--local` keeps to this computer. `--infrastructure` opens
@@ -214,6 +247,38 @@ Verified against llama.cpp b12588 and b12651, NInfer 2026-11-25.3 and PolyStrata
 (engine 0.1.66) with read-only captures (`tests/fixtures`). For a Strata server the process line shows
 the engine child (`strata-poly.exe`), which holds the model's memory, not the Python server in front of it.
 
+### Where each engine is found
+
+**Auto**: InferDeck finds the listening port from the running process. **Default port**: it checks a known
+address. **Manual**: you name the endpoint. On Linux, automatic discovery needs a loopback-accessible listener
+whose owning process is visible to the SSH user.
+
+| Engine | Windows, local view | Linux host over SSH |
+| --- | --- | --- |
+| llama.cpp | Auto: `llama-server` | Auto: `llama-server` |
+| Strata, PolyStrata | Auto: a Python listener with a `strata.exe` or `strata-poly.exe` child | Manual: configure the port with the `llama.cpp` adapter; the probe reads Strata's JSON `/metrics` |
+| Gufo | no Gufo-specific discovery or journal reader | Auto: `gufo` or `.gufo-wrapped` |
+| NInfer | Auto: `ninfer-serve` | Auto: `ninfer-serve`, through the model-listing adapter |
+| Ollama | Default port: `127.0.0.1:11434`, or `--ollama-url` | Auto: `ollama`, through the model-listing adapter |
+| other OpenAI-compatible servers | no generic process discovery | Manual: configure the port with the `openai` adapter (model IDs and endpoint status) |
+
+### What each endpoint reports
+
+| Engine and view | While a request runs | After a request |
+| --- | --- | --- |
+| llama.cpp, Windows and Linux | `/slots`: slot state, cached and processed prompt tokens, output progress, context occupancy. Counter changes give the live prefill and decode rates (`~`). | A readable engine log gives the engine's own per-request timings. A `/metrics` counter delta is attached to a request only when it can belong to exactly one; ambiguous deltas stay unused. Otherwise the row comes from polling, with durations marked `~`. |
+| Strata, PolyStrata, Windows and a configured Linux endpoint | JSON `/metrics`: phase, prompt progress, reused prefix, generated tokens. Work running outside the slot list has its own row; per-slot rates appear when the engine lists its slots. | The engine's `requests` records: prompt, reused and output tokens, prefill time, decode rate. |
+| Gufo chat, Linux | `/slots` and `/metrics`: slot progress and counters. The slot LEDs show polling estimates. | With access to the container journal, `src journal` rows carry Gufo's own token counts, prefill and decode rates, server-side time to first token, duration and outcome. |
+| Gufo image, Linux | model identity and readiness | From the container journal: image size, steps, encode, denoise and VAE times, total duration, or the reported error. |
+| llama.cpp embeddings, Linux | the `--embedding` flag of the discovered process marks the endpoint | With access to the server log or journal, one row per input: token count, server-side latency, tokens per second derived from the two. One API call can give several rows. |
+| NInfer, Windows | `/slots`: prompt length and cached prefix. `/stats`: phase and progress. The server-wide output counter counts for a request only while it runs alone. | Polling estimates; the request numbers are InferDeck's own count. |
+| Ollama, Windows | `/api/ps`: loaded models, parameter size, quantisation, size, VRAM use, context size and time until unload, where reported | no per-request timings |
+| NInfer, Ollama and the `openai` adapter, Linux | `/v1/models`: model IDs and endpoint status | no slot history, cache reuse or per-request throughput through this adapter |
+
+For llama.cpp on Linux, `discover_engine_logs` (discovered listeners) or `engine_log` (a configured endpoint)
+turns the log reader on. Time to first token in these rows is measured inside the engine; how long the caller
+waited needs a trace on the client.
+
 ## What the numbers mean
 
 | Field | Source and meaning |
@@ -292,6 +357,8 @@ setting, then Pi's default of 16,384 tokens. InferDeck reads these files without
 
 - Windows 10 1709 or later, Python 3.12 or later (tested with 3.13), a terminal with VT support
   (Windows Terminal, conhost, PowerShell, cmd). `--demo` and the server parts also run elsewhere.
+- On Linux: Python 3.12 or later (tested with 3.14) for InferDeck itself, and on the same computer what the
+  probe needs on a host (see the host overview point below); no SSH client.
 - GPU telemetry needs an NVIDIA driver (NVML). The WDDM memory counters are vendor-neutral; with several
   adapters the shared figure belongs to the adapter with the most dedicated use.
 - InferDeck only sends GET requests and reads files; it never sends an inference request.
@@ -301,6 +368,9 @@ setting, then Pi's default of 16,384 tokens. InferDeck reads these files without
   without readings); GPU processes from DRM render-node fdinfo. Optional: `journalctl` for engines that log to
   the journal, rootless `podman` for Gufo's container journal, `systemctl --user` for engine profiles. The probe
   runs as the SSH user and sees only what that user may read.
+- Across four rounds on one remote inference host, median time to first token was 1.99 s with monitoring off and
+  2.00 s with the SSH overview active. Median decode throughput was 100.8 and 100.7 tok/s, respectively. See
+  "Cost" in [DESIGN.md](DESIGN.md) for the measurement and what it used on both machines.
 - See [DESIGN.md](DESIGN.md) for the design rationale, measurements and the list of data limitations.
 
 ## Tests

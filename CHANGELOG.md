@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0 — 2026-12-10
+
+Added
+
+- Linux: `python3 inferdeck.py` opens the host overview for this computer without an inventory and without
+  SSH. The probe that serves SSH hosts is started locally, so Gufo with its request journal, llama.cpp,
+  Ollama and NInfer listeners and the AMD GPU readings appear as they do for a remote host. With an
+  `infrastructure.json` this computer is listed once, first; `--local` leaves the SSH hosts out. Quitting
+  ends the local probe and its journal followers.
+
+Documentation
+
+- README: a frame of the Linux overview at the top with the Linux start below it; where each engine is found
+  and what each endpoint reports, Windows local view beside Linux over SSH.
+- DESIGN.md "Cost": what 0.5.0 uses on a laptop and on a monitored host, and that time to first token and
+  decode rate did not change (`bench/overhead.py`, `evidence/bench/0.5.0-overhead.json`).
+
 ## 0.5.0 — 2026-12-08
 
 Added

@@ -2,6 +2,8 @@ import collections
 import json
 import http.server
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1138,3 +1140,110 @@ class ProfileGroupTests(unittest.TestCase):
         lines = self.screen(2)
         self.assertTrue(any(line.startswith('  Inference (llama.cpp :18194)  ready') for line in lines))
         self.assertEqual(sum(line.count(':18194 slot') for line in lines), 4)
+
+
+class LocalProbeTests(unittest.TestCase):
+    """On Linux this computer is read by the probe, started here without SSH (parse_options as main calls it)."""
+
+    SAVED = dict(local='BOX', hosts=[dict(name='GPUBOX', ssh='gpubox', endpoints=[])])
+
+    def checkout(self, inventory=None):
+        """A folder that looks like a clone: the probe beside inferdeck.py, an inventory only when given."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        Path(folder.name, 'host_probe.py').write_text('', encoding='utf-8')
+        if inventory is not None:
+            Path(folder.name, 'infrastructure.json').write_text(json.dumps(inventory), encoding='utf-8')
+        return patch.object(deck, '__file__', str(Path(folder.name, 'inferdeck.py')))
+
+    def host(self, **config):
+        return infra.RemoteHost(dict(endpoints=[], **config), deck.LlamaCppSource, deck.parse_prometheus, discover=False)
+
+    def test_linux_start_opens_the_overview_for_this_computer_without_inventory(self):
+        with self.checkout(), patch.object(deck, 'LINUX', True):
+            options = deck.parse_options([], saved_inventory=True)
+        self.assertTrue(options.local_probe)
+        self.assertEqual(options.inventory['hosts'], [])
+        monitor = deck.Monitor(options)
+        self.assertEqual([(h.local, h.config['name']) for h in monitor.hosts], [(True, monitor.host_name)])
+        snap = monitor.snapshot(1)
+        self.assertTrue(snap['overview_default'])
+        self.assertEqual([h['name'] for h in snap['hosts']], [monitor.host_name])      # no direct block beside it
+
+    def test_local_switch_and_once_leave_the_ssh_hosts_out_and_this_computer_appears_once(self):
+        with self.checkout(self.SAVED), patch.object(deck, 'LINUX', True):
+            plain = deck.parse_options([], saved_inventory=True)
+            local = deck.parse_options(['--local'], saved_inventory=True)
+            once = deck.parse_options(['--once'], saved_inventory=True)
+            demo = deck.parse_options(['--demo'], saved_inventory=True)
+        self.assertEqual([h['name'] for h in plain.inventory['hosts']], ['GPUBOX'])
+        self.assertEqual((local.local_probe, local.inventory['hosts']), (True, []))
+        self.assertEqual((once.local_probe, once.inventory['hosts']), (True, []))
+        self.assertEqual((demo.local_probe, demo.inventory), (False, None))
+        monitor = deck.Monitor(plain)
+        self.assertEqual([h.local for h in monitor.hosts], [True, False])
+        self.assertEqual([h['name'] for h in monitor.snapshot(1)['hosts']], ['BOX', 'GPUBOX'])
+        self.assertEqual([h.local for h in deck.Monitor(local).hosts], [True])
+
+    def test_other_platforms_and_library_use_keep_the_direct_view(self):
+        with self.checkout(self.SAVED), patch.object(deck, 'LINUX', False):
+            self.assertFalse(deck.parse_options([], saved_inventory=True).local_probe)
+            self.assertIsNone(deck.parse_options(['--local'], saved_inventory=True).inventory)
+        with patch.object(deck, 'LINUX', True):
+            options = deck.parse_options([])                   # not from main: no probe is started
+        self.assertFalse(options.local_probe)
+        monitor = deck.Monitor(options)
+        self.assertFalse(any(h.local for h in monitor.hosts))
+        self.assertEqual(monitor.snapshot(1)['hosts'][0]['name'], monitor.host_name)     # the direct block
+
+    def test_local_probe_command_has_no_ssh_and_the_same_probe_arguments(self):
+        local = self.host(name='BOX', local=True).command('CONFIG')
+        remote = self.host(name='GPUBOX', ssh='gpubox').command('CONFIG')
+        self.assertEqual(local, [sys.executable, '-I', '-B', '-u', '-', 'CONFIG'])
+        self.assertEqual((remote[0], remote[-7:]), ('ssh', ['gpubox', 'python3', '-I', '-B', '-u', '-', 'CONFIG']))
+
+    def test_local_probe_reads_as_this_computer_not_as_a_connection(self):
+        host = self.host(name='BOX', local=True)
+        self.assertEqual(host.view(0)['state'], 'starting')
+        host.ingest(None, dict(ram_total=1, ram_available=1), 1)
+        view = host.view(1)
+        self.assertEqual((view['state'], view['platform'], view['hardware']['ram_total']), ('', 'Linux', 1))
+        remote = self.host(name='GPUBOX', ssh='gpubox')
+        remote.ingest(None, dict(ram_total=1), 1)
+        self.assertEqual(remote.view(1)['state'], 'connected')
+
+    @unittest.skipUnless(Path('/proc/self/stat').exists(), 'needs /proc')
+    def test_ending_a_local_probe_ends_the_followers_it_started(self):
+        # A stand-in for the probe with one follower, as the real one keeps `podman logs -f` and `journalctl -f`.
+        code = "import subprocess, time; subprocess.Popen(['sleep', '60']); print('up', flush=True); time.sleep(60)"
+        probe = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE)
+        self.addCleanup(probe.stdout.close)
+        self.addCleanup(probe.kill)
+        probe.stdout.readline()
+        followers = infra.descendants(probe.pid)
+        self.assertEqual(len(followers), 1)
+        infra.end_probe(probe, local=True)
+        probe.wait(5)
+        deadline = time.time()+5
+        while time.time() < deadline and Path('/proc', str(followers[0])).exists():
+            time.sleep(0.05)
+        self.assertFalse(Path('/proc', str(followers[0])).exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the probe reads Linux interfaces')
+    def test_local_probe_delivers_hardware_without_ssh_and_stops_on_close(self):
+        host = self.host(name='BOX', local=True)
+        stop = threading.Event()
+        thread = threading.Thread(target=host.run, args=(stop,), daemon=True)
+        thread.start()
+        try:
+            deadline = time.time()+10
+            while time.time() < deadline and not host.view(time.monotonic())['hardware']:
+                time.sleep(0.1)
+            view = host.view(time.monotonic())
+            self.assertIn('ram_total', view['hardware'])
+            self.assertEqual(view['state'], '')
+        finally:
+            stop.set()
+            host.close()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())

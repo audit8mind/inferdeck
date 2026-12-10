@@ -1,0 +1,1385 @@
+{
+ "measured_at": "2026-12-09 20:26:56",
+ "inferdeck": "0.5.0",
+ "client": {
+  "label": "laptop",
+  "os": "Windows",
+  "logical_cpus": 16
+ },
+ "host": {
+  "label": "gpubox",
+  "os": "Linux",
+  "logical_cpus": 32
+ },
+ "request": {
+  "model": "qwen4-35b-a3b-q4km",
+  "prompt": "README.md prefix behind a random nonce (no prefix reuse)",
+  "context_chars": 20000,
+  "max_tokens": 400,
+  "temperature": 0,
+  "per_trial": 3
+ },
+ "window_s": 40,
+ "warmup_s": 12,
+ "rounds": 4,
+ "order": [
+  [
+   "none",
+   "local",
+   "overview"
+  ],
+  [
+   "local",
+   "overview",
+   "none"
+  ],
+  [
+   "overview",
+   "none",
+   "local"
+  ],
+  [
+   "none",
+   "overview",
+   "local"
+  ]
+ ],
+ "summary": {
+  "none": {
+   "trials": 4,
+   "flagged": 0,
+   "client_inferdeck_cpu_percent_of_one_core": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "client_ssh_cpu_percent_of_one_core": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "client_inferdeck_private_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "client_ssh_private_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_probe_cpu_percent_of_one_core": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_probe_rss_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_probe_pss_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_sshd_cpu_percent_of_one_core": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_sshd_rss_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "ttft_s": {
+    "median": 1.989,
+    "min": 1.97,
+    "max": 2.009,
+    "n": 12
+   },
+   "decode_tps": {
+    "median": 100.8,
+    "min": 89.4,
+    "max": 107.0,
+    "n": 12
+   },
+   "server_ttft_ms": {
+    "median": 1979.833,
+    "min": 1964.422,
+    "max": 1986.042,
+    "n": 12
+   },
+   "server_decode_tps": {
+    "median": 101.193,
+    "min": 89.869,
+    "max": 107.465,
+    "n": 12
+   }
+  },
+  "local": {
+   "trials": 4,
+   "flagged": 0,
+   "client_inferdeck_cpu_percent_of_one_core": {
+    "median": 0.664,
+    "min": 0.586,
+    "max": 0.742,
+    "n": 4
+   },
+   "client_ssh_cpu_percent_of_one_core": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "client_inferdeck_private_mib": {
+    "median": 58.4,
+    "min": 56.4,
+    "max": 60.0,
+    "n": 4
+   },
+   "client_ssh_private_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_probe_cpu_percent_of_one_core": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_probe_rss_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_probe_pss_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_sshd_cpu_percent_of_one_core": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "host_sshd_rss_mib": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.0,
+    "n": 4
+   },
+   "ttft_s": {
+    "median": 1.99,
+    "min": 1.974,
+    "max": 1.999,
+    "n": 12
+   },
+   "decode_tps": {
+    "median": 103.4,
+    "min": 96.1,
+    "max": 112.7,
+    "n": 12
+   },
+   "server_ttft_ms": {
+    "median": 1981.73,
+    "min": 1968.213,
+    "max": 1992.911,
+    "n": 12
+   },
+   "server_decode_tps": {
+    "median": 103.772,
+    "min": 97.056,
+    "max": 113.109,
+    "n": 12
+   }
+  },
+  "overview": {
+   "trials": 4,
+   "flagged": 0,
+   "client_inferdeck_cpu_percent_of_one_core": {
+    "median": 1.093,
+    "min": 0.937,
+    "max": 1.132,
+    "n": 4
+   },
+   "client_ssh_cpu_percent_of_one_core": {
+    "median": 0.117,
+    "min": 0.117,
+    "max": 0.156,
+    "n": 4
+   },
+   "client_inferdeck_private_mib": {
+    "median": 57.65,
+    "min": 56.6,
+    "max": 58.6,
+    "n": 4
+   },
+   "client_ssh_private_mib": {
+    "median": 2.9,
+    "min": 2.9,
+    "max": 2.9,
+    "n": 4
+   },
+   "host_probe_cpu_percent_of_one_core": {
+    "median": 1.911,
+    "min": 1.899,
+    "max": 1.999,
+    "n": 4
+   },
+   "host_probe_rss_mib": {
+    "median": 87.95,
+    "min": 87.6,
+    "max": 88.4,
+    "n": 4
+   },
+   "host_probe_pss_mib": {
+    "median": 56.0,
+    "min": 55.8,
+    "max": 56.3,
+    "n": 4
+   },
+   "host_sshd_cpu_percent_of_one_core": {
+    "median": 0.0,
+    "min": 0.0,
+    "max": 0.025,
+    "n": 4
+   },
+   "host_sshd_rss_mib": {
+    "median": 7.4,
+    "min": 7.4,
+    "max": 7.5,
+    "n": 4
+   },
+   "ttft_s": {
+    "median": 1.996,
+    "min": 1.978,
+    "max": 2.022,
+    "n": 12
+   },
+   "decode_tps": {
+    "median": 100.65,
+    "min": 92.3,
+    "max": 104.8,
+    "n": 12
+   },
+   "server_ttft_ms": {
+    "median": 1984.31,
+    "min": 1973.382,
+    "max": 2017.505,
+    "n": 12
+   },
+   "server_decode_tps": {
+    "median": 101.073,
+    "min": 92.665,
+    "max": 105.234,
+    "n": 12
+   }
+  }
+ },
+ "trials": [
+  {
+   "index": 0,
+   "variant": "none",
+   "at": "20:16:22",
+   "window_s": 40.0,
+   "client": {},
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "sshd_session": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "probes": 0
+   },
+   "requests": [
+    {
+     "ttft_s": 1.97,
+     "total_s": 6.431,
+     "decode_tps": 89.4,
+     "prompt_tokens": 5861,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1964.421504,
+     "server_prefill_tps": 3002.3751035905216,
+     "server_decode_tps": 89.86899107875291,
+     "draft_accepted_pct": 60.8,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.994,
+     "total_s": 6.145,
+     "decode_tps": 96.1,
+     "prompt_tokens": 5865,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1978.622573,
+     "server_prefill_tps": 2990.3747027454733,
+     "server_decode_tps": 96.42558752929494,
+     "draft_accepted_pct": 61.6,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.996,
+     "total_s": 5.872,
+     "decode_tps": 102.9,
+     "prompt_tokens": 5865,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1972.900588,
+     "server_prefill_tps": 2991.334750457898,
+     "server_decode_tps": 103.31919244357442,
+     "draft_accepted_pct": 63.7,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": null,
+   "flags": [],
+   "round": 1
+  },
+  {
+   "index": 1,
+   "variant": "local",
+   "at": "20:17:19",
+   "window_s": 40.0,
+   "client": {
+    "inferdeck": {
+     "cpu_seconds": 0.266,
+     "cpu_percent_of_one_core": 0.664,
+     "private_mib_mean": 56.4,
+     "private_mib_max": 56.4,
+     "working_set_mib_mean": 70.9,
+     "working_set_mib_max": 70.9,
+     "processes": 1
+    },
+    "ssh": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 0.0,
+     "private_mib_max": 0.0,
+     "working_set_mib_mean": 0.0,
+     "working_set_mib_max": 0.0,
+     "processes": 0
+    },
+    "other": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 1.2,
+     "private_mib_max": 1.2,
+     "working_set_mib_mean": 7.6,
+     "working_set_mib_max": 7.7,
+     "processes": 1
+    }
+   },
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "sshd_session": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "probes": 0
+   },
+   "requests": [
+    {
+     "ttft_s": 1.974,
+     "total_s": 5.791,
+     "decode_tps": 104.5,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1968.213344,
+     "server_prefill_tps": 2994.7875760548345,
+     "server_decode_tps": 104.98009567019308,
+     "draft_accepted_pct": 70.8,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.986,
+     "total_s": 5.823,
+     "decode_tps": 104.0,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1981.314765,
+     "server_prefill_tps": 2985.1771471647053,
+     "server_decode_tps": 104.32058299349167,
+     "draft_accepted_pct": 67.8,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.992,
+     "total_s": 5.842,
+     "decode_tps": 103.7,
+     "prompt_tokens": 5861,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1977.754168,
+     "server_prefill_tps": 2982.207135602166,
+     "server_decode_tps": 104.11051070434992,
+     "draft_accepted_pct": 69.9,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": 1220,
+   "flags": [],
+   "round": 1
+  },
+  {
+   "index": 2,
+   "variant": "overview",
+   "at": "20:18:16",
+   "window_s": 40.0,
+   "client": {
+    "inferdeck": {
+     "cpu_seconds": 0.375,
+     "cpu_percent_of_one_core": 0.937,
+     "private_mib_mean": 58.6,
+     "private_mib_max": 58.6,
+     "working_set_mib_mean": 73.8,
+     "working_set_mib_max": 73.8,
+     "processes": 1
+    },
+    "ssh": {
+     "cpu_seconds": 0.047,
+     "cpu_percent_of_one_core": 0.117,
+     "private_mib_mean": 2.9,
+     "private_mib_max": 2.9,
+     "working_set_mib_mean": 11.5,
+     "working_set_mib_max": 11.5,
+     "processes": 1
+    },
+    "other": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 2.4,
+     "private_mib_max": 2.4,
+     "working_set_mib_mean": 15.1,
+     "working_set_mib_max": 15.2,
+     "processes": 2
+    }
+   },
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0.8,
+     "cpu_percent_of_one_core": 1.999,
+     "rss_mib_mean": 88.4,
+     "rss_mib_max": 88.7,
+     "pss_mib_mean": 56.1,
+     "processes": [
+      "journalctl",
+      "podman",
+      "python3"
+     ]
+    },
+    "sshd_session": {
+     "cpu_seconds": 0.01,
+     "cpu_percent_of_one_core": 0.025,
+     "rss_mib_mean": 7.4,
+     "rss_mib_max": 7.4,
+     "pss_mib_mean": 0.0,
+     "processes": [
+      "sshd-session"
+     ]
+    },
+    "probes": 1
+   },
+   "requests": [
+    {
+     "ttft_s": 1.99,
+     "total_s": 5.842,
+     "decode_tps": 103.6,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1984.095765,
+     "server_prefill_tps": 2986.200756626363,
+     "server_decode_tps": 103.96368293636081,
+     "draft_accepted_pct": 69.4,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.978,
+     "total_s": 5.962,
+     "decode_tps": 100.1,
+     "prompt_tokens": 5862,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1973.382385,
+     "server_prefill_tps": 2989.333549982333,
+     "server_decode_tps": 100.50328706942659,
+     "draft_accepted_pct": 63.2,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.981,
+     "total_s": 5.902,
+     "decode_tps": 101.8,
+     "prompt_tokens": 5865,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1977.32172,
+     "server_prefill_tps": 2985.6255720555955,
+     "server_decode_tps": 102.11999529934512,
+     "draft_accepted_pct": 62.6,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": 1103,
+   "flags": [],
+   "round": 1
+  },
+  {
+   "index": 3,
+   "variant": "local",
+   "at": "20:19:14",
+   "window_s": 40.0,
+   "client": {
+    "inferdeck": {
+     "cpu_seconds": 0.234,
+     "cpu_percent_of_one_core": 0.586,
+     "private_mib_mean": 58.4,
+     "private_mib_max": 58.4,
+     "working_set_mib_mean": 73.3,
+     "working_set_mib_max": 73.4,
+     "processes": 1
+    },
+    "ssh": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 0.0,
+     "private_mib_max": 0.0,
+     "working_set_mib_mean": 0.0,
+     "working_set_mib_max": 0.0,
+     "processes": 0
+    },
+    "other": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 1.2,
+     "private_mib_max": 1.2,
+     "working_set_mib_mean": 7.6,
+     "working_set_mib_max": 7.7,
+     "processes": 1
+    }
+   },
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "sshd_session": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "probes": 0
+   },
+   "requests": [
+    {
+     "ttft_s": 1.991,
+     "total_s": 5.969,
+     "decode_tps": 100.3,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1984.513143,
+     "server_prefill_tps": 2977.4835201720152,
+     "server_decode_tps": 101.49060669852074,
+     "draft_accepted_pct": 65.6,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.999,
+     "total_s": 5.538,
+     "decode_tps": 112.7,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1992.911329,
+     "server_prefill_tps": 2988.129032830329,
+     "server_decode_tps": 113.10934462309373,
+     "draft_accepted_pct": 71.0,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.991,
+     "total_s": 6.141,
+     "decode_tps": 96.1,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1985.364118,
+     "server_prefill_tps": 2972.5987806196017,
+     "server_decode_tps": 97.05561516479587,
+     "draft_accepted_pct": 59.4,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": 1705,
+   "flags": [],
+   "round": 2
+  },
+  {
+   "index": 4,
+   "variant": "overview",
+   "at": "20:20:11",
+   "window_s": 40.0,
+   "client": {
+    "inferdeck": {
+     "cpu_seconds": 0.453,
+     "cpu_percent_of_one_core": 1.132,
+     "private_mib_mean": 57.4,
+     "private_mib_max": 57.4,
+     "working_set_mib_mean": 72.6,
+     "working_set_mib_max": 72.6,
+     "processes": 1
+    },
+    "ssh": {
+     "cpu_seconds": 0.047,
+     "cpu_percent_of_one_core": 0.117,
+     "private_mib_mean": 2.9,
+     "private_mib_max": 2.9,
+     "working_set_mib_mean": 11.5,
+     "working_set_mib_max": 11.5,
+     "processes": 1
+    },
+    "other": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 2.4,
+     "private_mib_max": 2.4,
+     "working_set_mib_mean": 15.1,
+     "working_set_mib_max": 15.2,
+     "processes": 2
+    }
+   },
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0.77,
+     "cpu_percent_of_one_core": 1.924,
+     "rss_mib_mean": 87.6,
+     "rss_mib_max": 87.7,
+     "pss_mib_mean": 55.8,
+     "processes": [
+      "journalctl",
+      "podman",
+      "python3"
+     ]
+    },
+    "sshd_session": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 7.4,
+     "rss_mib_max": 7.4,
+     "pss_mib_mean": 0.0,
+     "processes": [
+      "sshd-session"
+     ]
+    },
+    "probes": 1
+   },
+   "requests": [
+    {
+     "ttft_s": 2.005,
+     "total_s": 5.956,
+     "decode_tps": 101.0,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1980.200967,
+     "server_prefill_tps": 2978.9957407311726,
+     "server_decode_tps": 102.24392837646363,
+     "draft_accepted_pct": 64.5,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.998,
+     "total_s": 6.322,
+     "decode_tps": 92.3,
+     "prompt_tokens": 5865,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1992.548561,
+     "server_prefill_tps": 2968.403095171369,
+     "server_decode_tps": 92.66458707796478,
+     "draft_accepted_pct": 61.1,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.986,
+     "total_s": 5.793,
+     "decode_tps": 104.8,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1981.081652,
+     "server_prefill_tps": 2976.0758863433034,
+     "server_decode_tps": 105.23366040125116,
+     "draft_accepted_pct": 68.9,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": 1147,
+   "flags": [],
+   "round": 2
+  },
+  {
+   "index": 5,
+   "variant": "none",
+   "at": "20:21:08",
+   "window_s": 40.0,
+   "client": {},
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "sshd_session": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "probes": 0
+   },
+   "requests": [
+    {
+     "ttft_s": 1.986,
+     "total_s": 5.795,
+     "decode_tps": 104.8,
+     "prompt_tokens": 5865,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1980.843328,
+     "server_prefill_tps": 2977.773888083554,
+     "server_decode_tps": 105.19485778028019,
+     "draft_accepted_pct": 69.8,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.988,
+     "total_s": 5.859,
+     "decode_tps": 103.1,
+     "prompt_tokens": 5862,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1981.776311,
+     "server_prefill_tps": 2974.5253052008975,
+     "server_decode_tps": 103.47757992770221,
+     "draft_accepted_pct": 65.3,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.989,
+     "total_s": 5.926,
+     "decode_tps": 101.3,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1984.98092,
+     "server_prefill_tps": 2976.0365491520524,
+     "server_decode_tps": 101.75338114313291,
+     "draft_accepted_pct": 62.2,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": null,
+   "flags": [],
+   "round": 2
+  },
+  {
+   "index": 6,
+   "variant": "overview",
+   "at": "20:22:05",
+   "window_s": 40.0,
+   "client": {
+    "inferdeck": {
+     "cpu_seconds": 0.438,
+     "cpu_percent_of_one_core": 1.093,
+     "private_mib_mean": 57.9,
+     "private_mib_max": 57.9,
+     "working_set_mib_mean": 72.9,
+     "working_set_mib_max": 72.9,
+     "processes": 1
+    },
+    "ssh": {
+     "cpu_seconds": 0.062,
+     "cpu_percent_of_one_core": 0.156,
+     "private_mib_mean": 2.9,
+     "private_mib_max": 2.9,
+     "working_set_mib_mean": 11.5,
+     "working_set_mib_max": 11.5,
+     "processes": 1
+    },
+    "other": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 2.4,
+     "private_mib_max": 2.4,
+     "working_set_mib_mean": 15.1,
+     "working_set_mib_max": 15.2,
+     "processes": 2
+    }
+   },
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0.76,
+     "cpu_percent_of_one_core": 1.899,
+     "rss_mib_mean": 87.8,
+     "rss_mib_max": 87.9,
+     "pss_mib_mean": 55.9,
+     "processes": [
+      "journalctl",
+      "podman",
+      "python3"
+     ]
+    },
+    "sshd_session": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 7.4,
+     "rss_mib_max": 7.4,
+     "pss_mib_mean": 0.0,
+     "processes": [
+      "sshd-session"
+     ]
+    },
+    "probes": 1
+   },
+   "requests": [
+    {
+     "ttft_s": 2.003,
+     "total_s": 6.024,
+     "decode_tps": 99.2,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1999.323425,
+     "server_prefill_tps": 2949.156791933922,
+     "server_decode_tps": 99.62318675277413,
+     "draft_accepted_pct": 61.8,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 2.022,
+     "total_s": 5.898,
+     "decode_tps": 102.9,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 2017.504888,
+     "server_prefill_tps": 2923.255486084264,
+     "server_decode_tps": 103.3336224866424,
+     "draft_accepted_pct": 69.2,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 2.003,
+     "total_s": 6.202,
+     "decode_tps": 95.0,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1986.451376,
+     "server_prefill_tps": 2967.56648012367,
+     "server_decode_tps": 95.37122818180461,
+     "draft_accepted_pct": 62.0,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": 1422,
+   "flags": [],
+   "round": 3
+  },
+  {
+   "index": 7,
+   "variant": "none",
+   "at": "20:23:02",
+   "window_s": 40.0,
+   "client": {},
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "sshd_session": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "probes": 0
+   },
+   "requests": [
+    {
+     "ttft_s": 1.991,
+     "total_s": 5.719,
+     "decode_tps": 107.0,
+     "prompt_tokens": 5865,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1984.505423,
+     "server_prefill_tps": 2972.7172570961193,
+     "server_decode_tps": 107.4649221839997,
+     "draft_accepted_pct": 66.0,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 2.009,
+     "total_s": 6.156,
+     "decode_tps": 96.2,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1986.042179,
+     "server_prefill_tps": 2971.504723027372,
+     "server_decode_tps": 96.57773414024463,
+     "draft_accepted_pct": 66.9,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.993,
+     "total_s": 6.068,
+     "decode_tps": 97.9,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1978.822717,
+     "server_prefill_tps": 2979.929414151782,
+     "server_decode_tps": 98.2926357352163,
+     "draft_accepted_pct": 65.7,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": null,
+   "flags": [],
+   "round": 3
+  },
+  {
+   "index": 8,
+   "variant": "local",
+   "at": "20:23:59",
+   "window_s": 40.0,
+   "client": {
+    "inferdeck": {
+     "cpu_seconds": 0.297,
+     "cpu_percent_of_one_core": 0.742,
+     "private_mib_mean": 60.0,
+     "private_mib_max": 60.0,
+     "working_set_mib_mean": 75.0,
+     "working_set_mib_max": 75.0,
+     "processes": 1
+    },
+    "ssh": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 0.0,
+     "private_mib_max": 0.0,
+     "working_set_mib_mean": 0.0,
+     "working_set_mib_max": 0.0,
+     "processes": 0
+    },
+    "other": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 1.2,
+     "private_mib_max": 1.2,
+     "working_set_mib_mean": 7.6,
+     "working_set_mib_max": 7.6,
+     "processes": 1
+    }
+   },
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "sshd_session": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "probes": 0
+   },
+   "requests": [
+    {
+     "ttft_s": 1.993,
+     "total_s": 5.688,
+     "decode_tps": 108.0,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1975.086896,
+     "server_prefill_tps": 2985.9262308288094,
+     "server_decode_tps": 108.3484655328427,
+     "draft_accepted_pct": 70.9,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.993,
+     "total_s": 6.093,
+     "decode_tps": 97.3,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1979.387241,
+     "server_prefill_tps": 2979.245891308731,
+     "server_decode_tps": 97.69528611215021,
+     "draft_accepted_pct": 63.4,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.986,
+     "total_s": 5.857,
+     "decode_tps": 103.1,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1982.145051,
+     "server_prefill_tps": 2977.6975284231526,
+     "server_decode_tps": 103.43418859816914,
+     "draft_accepted_pct": 70.4,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": 1212,
+   "flags": [],
+   "round": 3
+  },
+  {
+   "index": 9,
+   "variant": "none",
+   "at": "20:24:56",
+   "window_s": 40.0,
+   "client": {},
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "sshd_session": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "probes": 0
+   },
+   "requests": [
+    {
+     "ttft_s": 1.989,
+     "total_s": 6.361,
+     "decode_tps": 91.3,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1982.244038,
+     "server_prefill_tps": 2976.277220217079,
+     "server_decode_tps": 91.55047944014501,
+     "draft_accepted_pct": 62.2,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.977,
+     "total_s": 5.956,
+     "decode_tps": 100.3,
+     "prompt_tokens": 5862,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1972.800212,
+     "server_prefill_tps": 2988.876751385474,
+     "server_decode_tps": 100.63178407678599,
+     "draft_accepted_pct": 62.5,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.981,
+     "total_s": 5.885,
+     "decode_tps": 102.2,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1974.114693,
+     "server_prefill_tps": 2988.7136174052143,
+     "server_decode_tps": 102.60255360770077,
+     "draft_accepted_pct": 65.0,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": null,
+   "flags": [],
+   "round": 4
+  },
+  {
+   "index": 10,
+   "variant": "overview",
+   "at": "20:25:54",
+   "window_s": 40.0,
+   "client": {
+    "inferdeck": {
+     "cpu_seconds": 0.438,
+     "cpu_percent_of_one_core": 1.093,
+     "private_mib_mean": 56.6,
+     "private_mib_max": 56.6,
+     "working_set_mib_mean": 71.2,
+     "working_set_mib_max": 71.3,
+     "processes": 1
+    },
+    "ssh": {
+     "cpu_seconds": 0.047,
+     "cpu_percent_of_one_core": 0.117,
+     "private_mib_mean": 2.9,
+     "private_mib_max": 2.9,
+     "working_set_mib_mean": 11.5,
+     "working_set_mib_max": 11.5,
+     "processes": 1
+    },
+    "other": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 2.4,
+     "private_mib_max": 2.4,
+     "working_set_mib_mean": 15.1,
+     "working_set_mib_max": 15.2,
+     "processes": 2
+    }
+   },
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0.76,
+     "cpu_percent_of_one_core": 1.899,
+     "rss_mib_mean": 88.1,
+     "rss_mib_max": 88.2,
+     "pss_mib_mean": 56.3,
+     "processes": [
+      "journalctl",
+      "podman",
+      "python3"
+     ]
+    },
+    "sshd_session": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 7.5,
+     "rss_mib_max": 7.5,
+     "pss_mib_mean": 0.0,
+     "processes": [
+      "sshd-session"
+     ]
+    },
+    "probes": 1
+   },
+   "requests": [
+    {
+     "ttft_s": 1.993,
+     "total_s": 6.073,
+     "decode_tps": 97.8,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1984.523513,
+     "server_prefill_tps": 2976.1960893063547,
+     "server_decode_tps": 98.09862685951656,
+     "draft_accepted_pct": 64.9,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 2.016,
+     "total_s": 5.995,
+     "decode_tps": 100.3,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1990.976106,
+     "server_prefill_tps": 2962.4022277410268,
+     "server_decode_tps": 100.6204639915934,
+     "draft_accepted_pct": 66.9,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.978,
+     "total_s": 5.925,
+     "decode_tps": 101.1,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1973.447693,
+     "server_prefill_tps": 2987.363621017598,
+     "server_decode_tps": 101.5256601570388,
+     "draft_accepted_pct": 64.7,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": 1355,
+   "flags": [],
+   "round": 4
+  },
+  {
+   "index": 11,
+   "variant": "local",
+   "at": "20:26:51",
+   "window_s": 40.0,
+   "client": {
+    "inferdeck": {
+     "cpu_seconds": 0.266,
+     "cpu_percent_of_one_core": 0.664,
+     "private_mib_mean": 58.4,
+     "private_mib_max": 58.4,
+     "working_set_mib_mean": 73.4,
+     "working_set_mib_max": 73.4,
+     "processes": 1
+    },
+    "ssh": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 0.0,
+     "private_mib_max": 0.0,
+     "working_set_mib_mean": 0.0,
+     "working_set_mib_max": 0.0,
+     "processes": 0
+    },
+    "other": {
+     "cpu_seconds": 0.0,
+     "cpu_percent_of_one_core": 0.0,
+     "private_mib_mean": 1.2,
+     "private_mib_max": 1.2,
+     "working_set_mib_mean": 7.6,
+     "working_set_mib_max": 7.7,
+     "processes": 1
+    }
+   },
+   "host": {
+    "probe_and_helpers": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "sshd_session": {
+     "cpu_seconds": 0,
+     "cpu_percent_of_one_core": 0.0,
+     "rss_mib_mean": 0.0,
+     "rss_mib_max": 0.0,
+     "pss_mib_mean": 0.0,
+     "processes": []
+    },
+    "probes": 0
+   },
+   "requests": [
+    {
+     "ttft_s": 1.982,
+     "total_s": 5.946,
+     "decode_tps": 100.7,
+     "prompt_tokens": 5863,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1976.032968,
+     "server_prefill_tps": 2983.7960094976806,
+     "server_decode_tps": 100.97584941550335,
+     "draft_accepted_pct": 66.1,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.99,
+     "total_s": 5.947,
+     "decode_tps": 100.8,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1983.113894,
+     "server_prefill_tps": 2975.565459202196,
+     "server_decode_tps": 101.14325106851139,
+     "draft_accepted_pct": 62.3,
+     "others_at_admission": 0
+    },
+    {
+     "ttft_s": 1.987,
+     "total_s": 5.781,
+     "decode_tps": 105.2,
+     "prompt_tokens": 5864,
+     "completion_tokens": 400,
+     "cached_tokens": 0,
+     "server_ttft_ms": 1982.373124,
+     "server_prefill_tps": 2974.955350557141,
+     "server_decode_tps": 105.53398573537474,
+     "draft_accepted_pct": 66.5,
+     "others_at_admission": 0
+    }
+   ],
+   "output_bytes_per_second": 1210,
+   "flags": [],
+   "round": 4
+  }
+ ]
+}

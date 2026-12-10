@@ -326,6 +326,32 @@ The numbers are signatures, not diagnoses.
 temperatures. The two PCIe calls block the machine thread for about 60 ms per second without using
 CPU time.
 
+0.5.0 with a monitored host (`bench/overhead.py`, raw data in `evidence/bench/0.5.0-overhead.json`): the
+same request went from the laptop (16 logical CPUs) to a Gufo server on a Linux host (32 logical CPUs),
+three times per 40 s window: about 5,860 fresh prompt tokens (no prefix reused), 400 output tokens,
+temperature 0. Four rounds of three variants in rotating order; median (range) over the four windows of a
+variant, for the two client figures over its twelve requests:
+
+| | no InferDeck | `--local` on the laptop | overview monitoring the host |
+| --- | ---: | ---: | ---: |
+| laptop, InferDeck: % of one core | – | 0.66 (0.59–0.74) | 1.09 (0.94–1.13) |
+| laptop, SSH client: % of one core | – | – | 0.12 (0.12–0.16) |
+| laptop, InferDeck: private MiB | – | 58.4 (56.4–60.0) | 57.7 (56.6–58.6) |
+| laptop, SSH client: private MiB | – | – | 2.9 (2.9–2.9) |
+| host, probe and helpers: % of one core | – | – | 1.91 (1.90–2.00) |
+| host, probe and helpers: resident MiB | – | – | 88.0 (87.6–88.4) |
+| host, sshd session: resident MiB | – | – | 7.4 (7.4–7.5) |
+| client: time to first token, s | 1.99 (1.97–2.01) | 1.99 (1.97–2.00) | 2.00 (1.98–2.02) |
+| client: decode, tok/s | 100.8 (89.4–107.0) | 103.4 (96.1–112.7) | 100.7 (92.3–104.8) |
+
+On the host the probe is one `python3` with two followers that stay (`podman logs -f` for the Gufo journal,
+`journalctl -f` for the embedding server) and short calls of `ss` and `systemctl`, whose CPU time is counted
+through the parent. 1.91 % of one core is 0.06 % of that host's 32; the three processes share memory, their
+proportional set size is 56 MiB. The sshd session used no measurable CPU time. Time to first token and decode
+rate differ less between the variants than within the variant without InferDeck. Not measured: the work the
+container runtime and journald do to serve the two followers, more than one host, and sessions longer than
+these windows.
+
 ### Servers are found by their process
 
 The launch scripts on the development machine put the same server on port 8194 or 8195 depending on the

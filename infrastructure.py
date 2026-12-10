@@ -3,11 +3,14 @@ import base64
 import datetime
 import collections
 import json
+import os
 from pathlib import Path
 import platform
 import re
+import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -413,9 +416,49 @@ class RemoteEndpoint:
         return result
 
 
+def descendants(root):
+    """PIDs below `root`, read from /proc."""
+    parents = {}
+    for entry in os.listdir('/proc'):
+        if entry.isdigit():
+            try:
+                stat = Path('/proc', entry, 'stat').read_text()
+                parents[int(entry)] = int(stat[stat.rindex(')')+2:].split()[1])
+            except (OSError, ValueError):
+                continue
+    found, todo = [], [root]
+    while todo:
+        pid = todo.pop()
+        children = [child for child, parent in parents.items() if parent == pid]
+        found += children
+        todo += children
+    return found
+
+
+def end_probe(process, local=False):
+    """Stop a probe. Over SSH the closing session ends the followers the probe started (`podman logs -f`,
+    `journalctl -f`); a probe started on this computer has no session of its own, so they are ended here."""
+    followers = []
+    if local and os.path.isdir('/proc'):
+        try:
+            os.kill(process.pid, signal.SIGSTOP)         # no new follower while the list is read
+        except OSError:
+            pass
+        followers = descendants(process.pid)
+    process.kill()
+    for pid in followers:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
 class RemoteHost:
+    """A host read through the probe: over SSH, or, with `local` in its config, started on this computer."""
+
     def __init__(self, config, source_factory, parse_metrics, discover=True, read_logs=True):
         self.config = config
+        self.local = bool(config.get('local'))
         self.make_endpoint = lambda e: RemoteEndpoint(e, source_factory, parse_metrics)
         self.endpoints = {e['name']: self.make_endpoint(e) for e in config['endpoints']}
         self.discover = discover
@@ -424,7 +467,7 @@ class RemoteHost:
         self.shown = {}             # group -> names of the endpoints shown last
         self.profiles, self.profiles_at = None, None     # the profile switcher's state as the probe read it
         self.lock = threading.Lock()
-        self.state = 'connecting'
+        self.state = 'starting' if self.local else 'connecting'
         self.at, self.hardware, self.process = None, {}, None
 
     def ingest(self, topic, data, now):
@@ -463,7 +506,8 @@ class RemoteHost:
         with self.lock:
             age = None if self.at is None else max(0, now - self.at)
             connected = self.state == 'connected'
-            return dict(name=self.config['name'], platform='Linux', state=self.state, age=age,
+            return dict(name=self.config['name'], platform='Linux', age=age,
+                        state='' if self.local and connected else self.state,
                         discovery_available=self.discovery_available if connected else None,
                         unified_memory=self.config.get('unified_memory', False),
                         led_ports=self.config.get('led_ports'),
@@ -527,9 +571,7 @@ class RemoteHost:
                        discover_engine_logs=self.read_logs and self.config.get('discover_engine_logs', False),
                        profile_lock=self.config.get('profile_lock'), profile_log=self.config.get('profile_log'))
         config = base64.b64encode(json.dumps(options).encode()).decode()
-        command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-                   '-o', 'ConnectTimeout=4', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
-                   self.config['ssh'], 'python3', '-I', '-B', '-u', '-', config]
+        command = self.command(config)
         while not stop.is_set():
             try:
                 with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -547,21 +589,29 @@ class RemoteHost:
                             topic, data = json.loads(line)
                             self.ingest(topic, data, time.monotonic())
                     finally:
-                        process.kill()
+                        end_probe(process, self.local)
                         process.wait()
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             finally:
                 with self.lock:
                     self.process = None
-                    self.state = 'SSH disconnected'
+                    self.state = 'probe stopped' if self.local else 'SSH disconnected'
                     self.hardware = {}
                     for endpoint in self.endpoints.values():
                         endpoint.valid = False
             if stop.wait(5):
                 break
 
+    def command(self, config):
+        """The probe's command line: the same interpreter flags and stdin feed here and over SSH."""
+        if self.local:
+            return [sys.executable, '-I', '-B', '-u', '-', config]
+        return ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+                '-o', 'ConnectTimeout=4', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
+                self.config['ssh'], 'python3', '-I', '-B', '-u', '-', config]
+
     def close(self):
         with self.lock:
             if self.process is not None:
-                self.process.kill()
+                end_probe(self.process, self.local)

@@ -26,8 +26,9 @@ import time
 import urllib.parse
 from ctypes import byref, c_double, c_int, c_longlong, c_size_t, c_uint, c_ulong, c_ulonglong, c_ushort, c_void_p, c_wchar_p, sizeof
 
-VERSION = '0.5.0'
+VERSION = '0.6.0'
 WINDOWS = sys.platform == 'win32'
+LINUX = sys.platform.startswith('linux')
 if WINDOWS:
     from ctypes import wintypes
 GIB = 1024**3
@@ -1937,6 +1938,15 @@ class Monitor:
             self.hosts = [RemoteHost(host, LlamaCppSource, parse_prometheus, not options.no_discover, not options.no_server_log)
                           for host in self.inventory['hosts']]
         self.host_name = self.inventory['local'] if self.inventory else socket.gethostname()
+        # On Linux this computer is read by the probe that serves the SSH hosts, started here without SSH: it knows
+        # the engines, journals and GPU readings the direct view does not. It then stands for this computer in the
+        # overview, once and first.
+        self.local_probe = bool(getattr(options, 'local_probe', False)) and self.overview_available
+        if self.local_probe:
+            from infrastructure import RemoteHost
+            self.hosts.insert(0, RemoteHost(dict(name=self.host_name, local=True, endpoints=[], discover_engine_logs=True),
+                                            LlamaCppSource, parse_prometheus, not options.no_discover,
+                                            not options.no_server_log))
         self.host_trends = None
         if self.overview_available:
             from infrastructure import HostTrends
@@ -2466,7 +2476,8 @@ class Monitor:
                         cpu=cpu)
             if self.overview_available:
                 from infrastructure import direct_hosts
-                snap['hosts'] = direct_hosts(self.host_name, snap) + [host.view(now) for host in self.hosts]
+                direct = [] if self.local_probe else direct_hosts(self.host_name, snap)
+                snap['hosts'] = direct + [host.view(now) for host in self.hosts]
                 self.host_trends.annotate(snap['hosts'], now)
             return snap
 
@@ -4210,7 +4221,9 @@ def main(argv=None):
 
 def parse_options(argv=None, saved_inventory=False):
     """`saved_inventory` (set by main, not by tests): a plain start opens the host overview when an
-    infrastructure.json lies beside InferDeck, so `inferdeck` alone shows the configured hosts."""
+    infrastructure.json lies beside InferDeck, so `inferdeck` alone shows the configured hosts. On Linux a
+    start from main always opens the overview, with this computer read by a local probe (`local_probe`):
+    `--local`, or `--once` without `--infrastructure`, then leaves the SSH hosts of a saved inventory out."""
     parser = argparse.ArgumentParser(prog='inferdeck', description=__doc__.split('\n\n')[0])
     parser.add_argument('--infrastructure', nargs='?', const='', metavar='FILE',
                         help='open the host overview (uses infrastructure.json beside InferDeck if present; '
@@ -4249,18 +4262,24 @@ def parse_options(argv=None, saved_inventory=False):
     parser.add_argument('--version', action='version', version=f'InferDeck {VERSION}')
     options = parser.parse_args(argv)
     saved = os.path.join(os.path.dirname(__file__), 'infrastructure.json')
-    if (saved_inventory and options.infrastructure is None and not (options.local or options.demo or options.once)
-            and os.path.isfile(saved)):
-        options.infrastructure = ''
-    if options.local:
-        options.infrastructure = None
+    options.local_probe = bool(saved_inventory and LINUX and not options.demo
+                               and os.path.isfile(os.path.join(os.path.dirname(__file__), 'host_probe.py')))
+    local_only = options.local_probe and (options.local or (options.once and options.infrastructure is None))
+    if options.local_probe:
+        if options.infrastructure is None or local_only:
+            options.infrastructure = ''
+    else:
+        if (saved_inventory and options.infrastructure is None and not (options.local or options.demo or options.once)
+                and os.path.isfile(saved)):
+            options.infrastructure = ''
+        if options.local:
+            options.infrastructure = None
     try:
         options.inventory = None
         if options.infrastructure is not None:
             from infrastructure import inventory
-            saved = os.path.join(os.path.dirname(__file__), 'infrastructure.json')
             path = options.infrastructure or (saved if os.path.isfile(saved) else None)
-            options.inventory = inventory(path)
+            options.inventory = inventory(None if local_only else path)
     except (ValueError, TypeError, KeyError, OSError, AttributeError, ImportError) as error:
         parser.error(f'invalid infrastructure inventory: {error}')
     options.interval = max(250, min(5000, options.interval))
