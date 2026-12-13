@@ -14,9 +14,9 @@ in tokens per second. Synthetic example based on measurements from a real run.*
 
 Two machines. Five inference slots. One terminal.
 
-<a href="evidence/video/inferdeck-live-demo.mp4?raw=true"><img src="evidence/video/inferdeck-live-demo-poster.png" width="480" alt="InferDeck in a terminal: a Windows laptop decoding at about 54 tok/s and a Linux host with four slots decoding at about 64 tok/s each, with the title InferDeck and the line Two machines. Five inference slots. One terminal."></a>
+https://github.com/user-attachments/assets/4f4349e8-0a6f-41be-9df7-008381bdb7dd
 
-*Click the picture for the recording (100 seconds, 7 MB, no sound).*
+*100 seconds, no sound. The same recording as a file: [inferdeck-live-demo.mp4](evidence/video/inferdeck-live-demo.mp4?raw=true).*
 
 A recording of InferDeck watching two local inference systems, at native speed:
 
