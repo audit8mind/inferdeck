@@ -45,7 +45,7 @@ servers, files and system counters.
      `--llamacpp-url http://127.0.0.1:PORT`, Ollama on another address with `--ollama-url`. Print the frame
      again with that option.
    - Linux: the overview of the computer itself lists what discovery finds: `llama-server`, Gufo, Ollama and
-     NInfer processes with a listener the current user can see. Version 0.6.0 has no option that adds another
+     NInfer processes with a listener the current user can see. This version has no option that adds another
      server to this overview. Report that as a limit; do not work around it.
    - No server running at all: `--demo --once --width 120 --height 30` shows that InferDeck itself works.
 6. Other computers appear in the same screen over SSH. Set this up only when the user asks for it, and follow

@@ -1,4 +1,4 @@
-# InferDeck 0.6.0
+# InferDeck 0.6.1
 
 A compact terminal monitor for local LLM inference on Linux and Windows: what the inference server is doing
 right now, how much of each prompt comes from the cache, how fast prefill and decode run, how full the

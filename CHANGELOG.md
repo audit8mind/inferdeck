@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 — 2026-12-13
 
 Documentation
 
+- A 100-second recording of InferDeck watching two machines, at the top of the README
+  (`evidence/video/inferdeck-live-demo.mp4`).
 - The README is an entry page: what InferDeck is, a recording of it at work, the setup and a short engine
   table. The manual moved unchanged to `docs/` (host overview, screen, engines, reference).
 - `AGENTS.md` tells an AI agent how to set InferDeck up for a user, how to check the result with one text
