@@ -10,6 +10,25 @@ library.
 *Four requests decoding in parallel on Strix Halo. Each green readout shows the estimated decode rate for one slot
 in tokens per second. Synthetic example based on measurements from a real run.*
 
+### Live demonstration
+
+Two machines. Five inference slots. One terminal.
+
+<a href="evidence/video/inferdeck-live-demo.mp4?raw=true"><img src="evidence/video/inferdeck-live-demo-poster.png" width="480" alt="InferDeck in a terminal: a Windows laptop decoding at about 54 tok/s and a Linux host with four slots decoding at about 64 tok/s each, with the title InferDeck and the line Two machines. Five inference slots. One terminal."></a>
+
+*Click the picture for the recording (100 seconds, 7 MB, no sound).*
+
+A recording of InferDeck watching two local inference systems, at native speed:
+
+- AMD Strix Halo, 64 GB unified memory, Linux: four concurrent inference slots
+- RTX 5060 laptop, 8 GB VRAM, Windows: a local coding agent
+- Prompt processing, cache reuse, token generation and hardware telemetry
+
+The four server sessions are a scripted, repeatable load: the model returns source files with small changes, so
+speculative decoding accepts most tokens and a single slot runs far above its usual rate. The laptop runs a
+coding agent on a small prepared task. Generation rates vary with the workload and with how many speculated
+tokens are accepted.
+
 ```
 python3 inferdeck.py              # Linux: the overview for this computer, no inventory and no SSH
 ```
