@@ -381,7 +381,7 @@ def main():
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--requests', type=int, default=3)
     parser.add_argument('--max-tokens', type=int, default=400)
-    parser.add_argument('--context-chars', type=int, default=20000, help='characters of README.md used as the prompt text')
+    parser.add_argument('--context-chars', type=int, default=20000, help='characters of README.md and docs/*.md used as the prompt text')
     parser.add_argument('--warmup', type=float, default=12)
     parser.add_argument('--window', type=float, default=40)
     parser.add_argument('--gap', type=float, default=3)
@@ -389,7 +389,9 @@ def main():
     args = parser.parse_args()
     args.url = f'http://127.0.0.1:{args.local_port}'
     out = Path(args.out).resolve()
-    context = (REPO / 'README.md').read_text(encoding='utf-8')[:args.context_chars]
+    # The prompt text: the README followed by the manual under docs/, which the README used to contain.
+    context = ''.join(path.read_text(encoding='utf-8') for path in
+                      [REPO / 'README.md', *sorted((REPO / 'docs').glob('*.md'))])[:args.context_chars]
     host = Host(args.ssh, args.local_port, args.remote_port)
     trials = []
     scratch = Path(tempfile.mkdtemp(prefix='inferdeck-overhead-'))       # rendered frames carry host names: not kept
@@ -420,7 +422,7 @@ def main():
             inferdeck=re.search(r"^VERSION = '([^']+)'", (REPO / 'inferdeck.py').read_text(encoding='utf-8'), re.M).group(1),
             client=dict(label='laptop', os='Windows', logical_cpus=os.cpu_count()),
             host=dict(label='gpubox', os='Linux', logical_cpus=first['cpus']),
-            request=dict(model=args.model, prompt='README.md prefix behind a random nonce (no prefix reuse)',
+            request=dict(model=args.model, prompt='README.md and docs/*.md prefix behind a random nonce (no prefix reuse)',
                          context_chars=args.context_chars, max_tokens=args.max_tokens, temperature=0,
                          per_trial=args.requests),
             window_s=args.window, warmup_s=args.warmup, rounds=args.rounds,

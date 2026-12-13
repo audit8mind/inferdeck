@@ -1,0 +1,67 @@
+# Instructions for AI agents
+
+You are setting up InferDeck for a user, or working on its code. InferDeck is a terminal monitor for local LLM
+inference servers. It is one Python program with no dependencies. It only reads: HTTP GET requests to the
+servers, files and system counters.
+
+## Setting it up for a user
+
+### Rules
+
+- Do not change anything that belongs to the user's inference setup: no stopping, restarting or reconfiguring of
+  servers, services or containers, no edits to their files, no changes to ports or the firewall.
+- Install nothing (no `pip`, no package manager) and do not use `sudo` or an elevated shell. InferDeck needs
+  neither.
+- Do not send chat, completion or embedding requests to a server to "test" it. Use GET requests only
+  (`/health`, `/props`, `/v1/models`, Ollama's `/api/ps`).
+- Do not read, print or copy API keys or tokens. If a server needs one, say so and stop there.
+- Write only inside the clone. The one file you may create there is `infrastructure.json` (ignored by Git).
+- Do not start the interactive screen in your own shell: it runs until someone presses `q`. Use `--once`,
+  which prints one frame and exits. The user starts the interactive screen.
+
+### Steps
+
+1. Check Python: `python3 --version` on Linux, `python --version` on Windows. InferDeck needs 3.12 or later.
+   If it is older or missing, tell the user and stop.
+2. Clone `https://github.com/audit8mind/inferdeck` into a folder the user named, or into `inferdeck` in their
+   home directory. If a clone is already there, use it.
+3. In the clone, print one frame (it collects for three seconds first):
+   - Linux: `python3 inferdeck.py --once --width 120 --height 30`
+   - Windows: `python inferdeck.py --once --width 120 --height 30`
+4. Read the frame.
+   - Linux prints the host overview. Each server found has a line `<process> :<port> (<adapter>)  ready  <models>`
+     followed by its slot rows. `No inference endpoint observed` means none was found.
+   - Windows prints the detail view. Each server found has a block that starts with its model name, engine and
+     address, and the events panel has a line such as `Strata 127.0.0.1:8195 online`.
+     `no inference server reachable` means none was found.
+   - Exit code 0 and at least one server shown as ready or online: live telemetry works.
+5. If the user runs a server that the frame does not show, find out why before changing anything:
+   - Look for the listener, read-only: `ss -Hltnp` on Linux; on Windows
+     `Get-NetTCPConnection -State Listen` with the owning process.
+   - Windows: a llama.cpp-style server (it answers `/props` or `/slots`) on another address is added with
+     `--llamacpp-url http://127.0.0.1:PORT`, Ollama on another address with `--ollama-url`. Print the frame
+     again with that option.
+   - Linux: the overview of the computer itself lists what discovery finds: `llama-server`, Gufo, Ollama and
+     NInfer processes with a listener the current user can see. Version 0.6.0 has no option that adds another
+     server to this overview. Report that as a limit; do not work around it.
+   - No server running at all: `--demo --once --width 120 --height 30` shows that InferDeck itself works.
+6. Other computers appear in the same screen over SSH. Set this up only when the user asks for it, and follow
+   [docs/host-overview.md](docs/host-overview.md): it needs an SSH alias that answers without a prompt, and an
+   `infrastructure.json` made from `infrastructure.example.json`.
+
+### What to tell the user
+
+- The command that starts the interactive screen in the clone: `python3 inferdeck.py` on Linux,
+  `python inferdeck.py` on Windows, with any option you had to add. `q` quits.
+- Which servers the frame showed: engine, address and model.
+- What their engine does not report. Ollama, for example, shows loaded models and memory but no per-request
+  timings. The table is in [docs/engines.md](docs/engines.md).
+- Anything you found running that InferDeck does not show, and why.
+
+## Working on the code
+
+- Tests: `python -m unittest -v test_inferdeck test_infrastructure`. They need no server, no GPU and no SSH.
+- Read "Guiding principle: a calm instrument" in [DESIGN.md](DESIGN.md) before changing the screen: rows keep
+  their place, nothing appears or disappears with the data, a missing reading is `—` and never a zero.
+- InferDeck must stay read-only towards the servers and free of dependencies outside the standard library.
+- Record a user-visible change in [CHANGELOG.md](CHANGELOG.md).

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Documentation
+
+- The README is an entry page: what InferDeck is, a recording of it at work, the setup and a short engine
+  table. The manual moved unchanged to `docs/` (host overview, screen, engines, reference).
+- `AGENTS.md` tells an AI agent how to set InferDeck up for a user, how to check the result with one text
+  frame and what it must leave alone. The README offers this as the first way to install.
+- `bench/overhead.py` builds its prompt text from the README and `docs/`, so the prompt keeps its length.
+
 ## 0.6.0 — 2026-12-10
 
 Added
