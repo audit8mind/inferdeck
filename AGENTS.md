@@ -23,8 +23,8 @@ servers, files and system counters.
 
 1. Check Python: `python3 --version` on Linux, `python --version` on Windows. InferDeck needs 3.12 or later.
    If it is older or missing, tell the user and stop.
-2. Clone `https://github.com/audit8mind/inferdeck` into a folder the user named, or into `inferdeck` in their
-   home directory. If a clone is already there, use it.
+2. Clone `https://github.com/audit8mind/inferdeck` into a folder the user named, or into `inferdeck` below the
+   current directory. If a clone is already there, use it.
 3. In the clone, print one frame (it collects for three seconds first):
    - Linux: `python3 inferdeck.py --once --width 120 --height 30`
    - Windows: `python inferdeck.py --once --width 120 --height 30`
@@ -38,6 +38,9 @@ servers, files and system counters.
 5. If the user runs a server that the frame does not show, find out why before changing anything:
    - Look for the listener, read-only: `ss -Hltnp` on Linux; on Windows
      `Get-NetTCPConnection -State Listen` with the owning process.
+   - Do not judge a listener by its process name alone. A port owned by `ssh` or a proxy can forward to an
+     inference server on another computer: ask it with GET `/health`, `/props` or `/v1/models` before you
+     rule it out. If it answers like a server, treat it as one.
    - Windows: a llama.cpp-style server (it answers `/props` or `/slots`) on another address is added with
      `--llamacpp-url http://127.0.0.1:PORT`, Ollama on another address with `--ollama-url`. Print the frame
      again with that option.
@@ -51,8 +54,8 @@ servers, files and system counters.
 
 ### What to tell the user
 
-- The command that starts the interactive screen in the clone: `python3 inferdeck.py` on Linux,
-  `python inferdeck.py` on Windows, with any option you had to add. `q` quits.
+- The full path of the clone and the command that starts the interactive screen there: `python3 inferdeck.py`
+  on Linux, `python inferdeck.py` on Windows, with any option you had to add. `q` quits.
 - Which servers the frame showed: engine, address and model.
 - What their engine does not report. Ollama, for example, shows loaded models and memory but no per-request
   timings. The table is in [docs/engines.md](docs/engines.md).
