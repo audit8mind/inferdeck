@@ -29,8 +29,9 @@ servers, files and system counters.
    - Linux: `python3 inferdeck.py --once --width 120 --height 30`
    - Windows: `python inferdeck.py --once --width 120 --height 30`
 4. Read the frame.
-   - Linux prints the host overview. Each server found has a line `<process> :<port> (<adapter>)  ready  <models>`
-     followed by its slot rows. `No inference endpoint observed` means none was found.
+   - Linux prints the host overview. Each server found has a status line `<engine> :<port>   ready   <busy>/<slots>
+     busy`, followed by a table with one row per slot; the `PID` row above names the model file it loaded.
+     `No inference endpoint observed` means none was found.
    - Windows prints the detail view. Each server found has a block that starts with its model name, engine and
      address, and the events panel has a line such as `Strata 127.0.0.1:8195 online`.
      `no inference server reachable` means none was found.

@@ -115,11 +115,14 @@ def frames():
             clock[0] = float(second)
             slots, busy = slots_at(second, decoded)
             records = [record for end, record in earlier if second - 1 < end <= second]
+            sample = hardware(second, busy)      # the probe's one-second reading for the graphs (since 0.7.0)
+            host.ingest('!second', dict(cpu=sample['cpu'], gpu_util=[g['util'] for g in sample['gpus']]), clock[0])
             if second % 3 == 0 or busy:
                 host.ingest(None, hardware(second, busy), clock[0])
                 host.ingest(KEY, endpoint(slots, records, busy), clock[0])
             elif records:
                 host.ingest(KEY, endpoint(slots, records, busy), clock[0])
+            monitor.snapshot(clock[0])           # the screen refreshes every second; its graphs keep one sample each
             for name, at in FRAMES.items():
                 if second == at:
                     snap = monitor.snapshot(clock[0])

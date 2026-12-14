@@ -67,7 +67,9 @@ def drm_processes(previous, proc=Path('/proc')):
                 args = (pid/'cmdline').read_bytes().split(b'\0')
                 for i, arg in enumerate(args[:-1]):
                     if arg in (b'-m', b'--model') and args[i+1].lower().endswith((b'.gguf', b'.ninfer', b'.safetensors')):
-                        model = Path(os.fsdecode(args[i+1])).name
+                        # File name with its folder: two model sets can hold files of the same name.
+                        path = Path(os.fsdecode(args[i+1]))
+                        model = f'{path.parent.name}/{path.name}' if path.parent.name else path.name
                         break
             except OSError:
                 pass
@@ -93,6 +95,112 @@ class GPUProcessSampler:
         for seen, row in sorted(missing, key=lambda item: -item[0])[:3]:
             rows.append(dict(row, activity='last seen', seen_ago=int(now-seen)))
         return rows
+
+
+def psi_full(path):
+    """Cumulative microseconds in which all non-idle tasks of the group waited (PSI `full` line), or None."""
+    try:
+        for line in path.read_text().splitlines():
+            if line.startswith('full '):
+                return int(line.rsplit('total=', 1)[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class StorageSampler:
+    """Block I/O of the physical disks and I/O pressure, once per call; rates over the time actually measured.
+
+    Sources (all readable without root): /proc/diskstats summed over whole physical disks (no partitions, LVM,
+    loop or zram), PSI `full` for the host and for the cgroup of the inference engine's process, the NVMe
+    temperature from hwmon and the root file system's usage. Temperature and usage are read every
+    `slow_every` seconds: reading an NVMe temperature sends the drive a command."""
+
+    def __init__(self, proc=Path('/proc'), sysfs=Path('/sys'), statvfs=None, slow_every=10):
+        self.proc, self.sysfs, self.slow_every = proc, sysfs, slow_every
+        self.statvfs = statvfs or getattr(os, 'statvfs', None)     # Linux only; tests run anywhere
+        try:
+            self.disks = sorted(p.name for p in (sysfs / 'block').iterdir() if (p / 'device').exists())
+        except OSError:
+            self.disks = []
+        self.previous = None
+        self.slow, self.slow_at = {}, None
+
+    def counters(self):
+        """reads, read sectors, read ms, writes, write sectors, write ms, weighted ms (kernel block/stat)."""
+        total, found = [0]*7, False
+        try:
+            lines = (self.proc / 'diskstats').read_text().splitlines()
+        except OSError:
+            return None
+        for line in lines:
+            fields = line.split()
+            if len(fields) >= 14 and fields[2] in self.disks:
+                found = True
+                for index, column in enumerate((3, 5, 6, 7, 9, 10, 13)):
+                    total[index] += int(fields[column])
+        return total if found else None
+
+    def cgroup(self, pid):
+        try:
+            for line in (self.proc / str(pid) / 'cgroup').read_text().splitlines():
+                if line.startswith('0::'):
+                    return self.sysfs / 'fs' / 'cgroup' / line[3:].strip().lstrip('/')
+        except OSError:
+            pass
+        return None
+
+    def read_slow(self):
+        temps = []
+        try:
+            chips = list((self.sysfs / 'class' / 'hwmon').glob('hwmon*'))
+        except OSError:
+            chips = []
+        for chip in chips:
+            try:
+                if (chip / 'name').read_text().strip() != 'nvme':
+                    continue
+            except OSError:
+                continue
+            temp = number(chip / 'temp1_input', 1000)          # temp1 is the drive's Composite temperature
+            if temp is not None:
+                temps.append(temp)
+        result = dict(temp=max(temps) if temps else None)
+        try:
+            if self.statvfs is None:
+                return result
+            fs = self.statvfs('/')
+            used, free = (fs.f_blocks - fs.f_bfree) * fs.f_frsize, fs.f_bavail * fs.f_frsize
+            result.update(fs_used=used/(used+free) if used+free else None, fs_free=free)   # as df counts it
+        except OSError:
+            pass
+        return result
+
+    def sample(self, now, engine_pid=None, engine=None):
+        group = self.cgroup(engine_pid) if engine_pid else None
+        current = dict(at=now, disks=self.counters(), host=psi_full(self.proc / 'pressure' / 'io'),
+                       pid=engine_pid, engine=psi_full(group / 'io.pressure') if group else None)
+        if self.slow_at is None or now - self.slow_at >= self.slow_every:
+            self.slow, self.slow_at = self.read_slow(), now
+        result = dict(devices=self.disks, engine=engine if current['engine'] is not None else None, **self.slow)
+        previous, self.previous = self.previous, current
+        seconds = now - previous['at'] if previous else 0
+        if seconds <= 0:
+            return result
+        result['interval'] = round(seconds, 3)
+        old, new = previous['disks'], current['disks']
+        if old and new and all(b >= a for a, b in zip(old, new)):      # a decrease (reset, wrap) gives no rates
+            reads, rsec, rms, writes, wsec, wms, weighted = (b - a for a, b in zip(old, new))
+            result.update(read_bps=rsec*512/seconds, write_bps=wsec*512/seconds,
+                          read_iops=reads/seconds, write_iops=writes/seconds,
+                          read_ms=rms/reads if reads else None, write_ms=wms/writes if writes else None,
+                          queue=weighted/(seconds*1000))
+        def stall(a, b):
+            return 100*(b - a)/(seconds*1e6) if a is not None and b is not None and b >= a else None
+        result['host_stall'] = stall(previous['host'], current['host'])
+        if current['pid'] == previous['pid']:
+            result['engine_stall'] = stall(previous['engine'], current['engine'])
+        return result
 
 
 def cpu_thermal(hwmon=Path('/sys/class/hwmon')):
@@ -145,25 +253,41 @@ def amdgpu_name(dev, table=Path('/usr/share/libdrm/amdgpu.ids')):
     return _GPU_NAMES[key]
 
 
+def cpu_load(previous):
+    """CPU load in % since `previous` (total, idle jiffies from /proc/stat), and the new reading."""
+    times = list(map(int, Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+    total, idle = sum(times), sum(times[3:5])
+    load = None
+    if previous and total > previous[0]:
+        load = 100 * (1 - (idle - previous[1]) / (total - previous[0]))
+    return load, (total, idle)
+
+
+def amdgpu_devices():
+    for card in sorted(Path('/sys/class/drm').glob('card[0-9]*')):
+        dev = card / 'device'
+        if card.name[4:].isdigit() and (dev / 'driver').resolve().name == 'amdgpu':
+            yield dev
+
+
+def gpu_loads(devices=None):
+    """`gpu_busy_percent` of every AMD GPU, in the order of `hardware()`'s list. Pass the devices found once to
+    spare the directory scan in a loop."""
+    return [number(dev / 'gpu_busy_percent') for dev in (amdgpu_devices() if devices is None else devices)]
+
+
 def hardware(previous, include_gpu=True):
     mem = {}
     for line in Path('/proc/meminfo').read_text().splitlines():
         key, _, value = line.partition(':')
         if key in ('MemTotal', 'MemAvailable'):
             mem[key] = int(value.split()[0]) * 1024
-    times = list(map(int, Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
-    total, idle = sum(times), sum(times[3:5])
-    cpu = None
-    if previous and total > previous[0]:
-        cpu = 100 * (1 - (idle - previous[1]) / (total - previous[0]))
+    cpu, sample = cpu_load(previous)
     result = dict(ram_total=mem.get('MemTotal'), ram_available=mem.get('MemAvailable'), cpu=cpu, gpus=[])
     result['cpu_thermal'] = cpu_thermal()
     if not include_gpu:
-        return result, (total, idle)
-    for card in sorted(Path('/sys/class/drm').glob('card[0-9]*')):
-        dev = card / 'device'
-        if not card.name[4:].isdigit() or (dev / 'driver').resolve().name != 'amdgpu':
-            continue
+        return result, sample
+    for dev in amdgpu_devices():
         gpu = {key: number(dev / ('mem_info_' + key)) for key in
                ('vram_total', 'vram_used', 'gtt_total', 'gtt_used')}
         gpu.update(device=dev.resolve().name, util=number(dev / 'gpu_busy_percent'))
@@ -176,7 +300,7 @@ def hardware(previous, include_gpu=True):
             gpu['watts'] = watts if watts is not None else number(sensor / 'power1_input', 1000000)
             break
         result['gpus'].append(gpu)
-    return result, (total, idle)
+    return result, sample
 
 
 def read_api(port, path, headers, address='127.0.0.1'):
@@ -650,6 +774,8 @@ def stream(endpoints, discover=True, discover_engine_logs=False, profile_lock=No
                 engine = owners.get(config['port'])
                 if engine and not data.get('key_error'):
                     data['engine'] = engine
+                    if pids.get(config['port']):
+                        data['owner_pid'] = pids[config['port']]     # tells a restart from the same server
                 if engine == 'gufo' and not data.get('key_error'):
                     records = journal.sample(pids.get(config['port']))
                     if records is not None:
@@ -677,10 +803,39 @@ def stream(endpoints, discover=True, discover_engine_logs=False, profile_lock=No
         threading.Thread(target=endpoints_loop, args=(topic, config, retired), daemon=True).start()
         return retired
 
+    def second_loop():
+        # Once per second on its own clock (the full hardware sample comes every three seconds): CPU load, GPU load
+        # and storage, so every graph of the overview has the same one-second samples. A skipped tick is not made up;
+        # rates use the interval actually measured.
+        storage = StorageSampler()
+        if not storage.disks and psi_full(Path('/proc/pressure/io')) is None:
+            storage = None
+        cpu_previous = None
+        gpus = list(amdgpu_devices())
+        tick = time.monotonic()
+        while True:
+            # The engine whose I/O stalls are shown: the first configured endpoint with a known owner, else any.
+            ports = [e['port'] for e in endpoints] + sorted(pids)
+            port = next((p for p in ports if pids.get(p)), None)
+            try:
+                cpu, cpu_previous = cpu_load(cpu_previous)
+                sample = dict(cpu=cpu, gpu_util=gpu_loads(gpus),
+                              storage=storage.sample(time.monotonic(), pids.get(port), owners.get(port)) if storage else None)
+            except (OSError, ValueError):
+                sample = None                                   # an unreadable tick is skipped, not fatal
+            if sample is not None:
+                send('!second', sample)
+            tick += 1
+            delay = tick - time.monotonic()
+            if delay < 0:
+                tick, delay = time.monotonic(), 0
+            time.sleep(delay)
+
     owners, pids = {}, {}   # port -> engine / PID; replaced by the scan below, read by the endpoint threads
     # The hardware heartbeat also detects a closed SSH channel while engines are idle.
     for endpoint in endpoints:
         start(endpoint['name'], endpoint)
+    threading.Thread(target=second_loop, daemon=True).start()
     configured = {e['port'] for e in endpoints}
     endpoint_ports = set(configured)    # configured and discovered inference ports, for the GPU process rows
     workers = {}

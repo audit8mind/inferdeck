@@ -1,17 +1,17 @@
-# InferDeck 0.6.1
+# InferDeck 0.7.0
 
 A compact terminal monitor for local LLM inference on Linux and Windows: what the inference server is doing
 right now, how much of each prompt comes from the cache, how fast prefill and decode run, how full the
 context is, and how hot the GPU and the CPU are while they share the work. It needs only Python's standard
 library, and it only reads: it never sends an inference request.
 
-https://github.com/user-attachments/assets/4f4349e8-0a6f-41be-9df7-008381bdb7dd
+https://github.com/user-attachments/assets/79c6065b-e84d-4d40-af57-80a01421d254
 
-*Two machines, five inference slots, one terminal: a 64 GB Strix Halo host on Linux with four concurrent slots and
-an RTX 5060 laptop (8 GB VRAM) on Windows running a local coding agent. 100 seconds at native speed, no sound
-([the recording as a file](evidence/video/inferdeck-live-demo.mp4?raw=true)). The four server sessions are a
-scripted, repeatable load in which speculative decoding accepts most tokens, so a single slot runs far above its
-usual rate; the laptop works on a small prepared task. Rates vary with the workload.*
+*Five inference slots, two machines, one terminal: an RTX 5060 laptop (8 GB VRAM) on Windows and a 64 GB Strix
+Halo host on Linux. Live telemetry, context usage, cache reuse and storage activity. 256 seconds in real time, no
+audio. Both machines run a scripted, repeatable load of long code-reading conversations, one to four sessions on the
+Strix Halo host and one or two on the laptop; it stops near the end, so the screen settles. Rates vary with the
+workload.*
 
 ## Set it up
 

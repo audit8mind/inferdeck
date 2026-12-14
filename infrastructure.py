@@ -11,8 +11,12 @@ import signal
 import socket
 import subprocess
 import sys
+import ssl
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 
 PROBE = Path(__file__).with_name('host_probe.py')
@@ -21,19 +25,25 @@ RECENT_KEEP = 10                # finished requests kept across a replaced track
 DOWN_STATES = ('API unreachable', 'stale', 'awaiting sample', 'offline')   # an endpoint that is not answering
 TREND_LENGTH = 120              # one sample per second per host and series
 PROCESS_ROWS = 2                # GPU process rows per host that reports processes; they keep their place
+CLIENT_INTERVAL = 5             # seconds between two checks of an endpoint's client URL from this computer
+CLIENT_TIMEOUT = 4              # Windows retries a refused loopback connection for about two seconds
+BOUNDARY_KEEP = 3               # server changes remembered per endpoint for the recent table
 
 
 def slot_rates(host):
     """Summed live decode and prefill rates of the host's busy slots. (None, None) when no endpoint reports
-    slots, so a host without slot data draws gaps rather than an idle zero."""
+    slots, or only slot rows without a reading, so a host without slot data draws gaps rather than an idle zero."""
     decode = prefill = None
     for ep in host.get('endpoints', []):
         for slot in ep.get('slots') or []:
+            phase = slot.get('activity') or slot.get('phase')
+            observed = slot.get('observed', slot.get('running'))
+            if observed is None or phase in ('offline', 'no data'):
+                continue        # a slot row kept in place without a reading says nothing about the rate
             if decode is None:
                 decode = prefill = 0.0
-            if not slot.get('observed', slot.get('running')):
+            if not observed:
                 continue
-            phase = slot.get('activity') or slot.get('phase')
             if phase == 'decode' and slot.get('decode_rate') is not None:
                 decode += slot['decode_rate']
             elif phase == 'prefill' and slot.get('prefill_rate') is not None:
@@ -50,15 +60,15 @@ def slot_rates(host):
 
 
 class HostTrends:
-    """Per-host history for the overview: GPU load and summed slot rates once per second, and the lowest
-    available RAM since start. Host views are rebuilt for every frame; this keeps what must outlive one frame."""
+    """Per-host history for the overview: GPU and CPU load, summed slot rates, the share of time the engine stalled
+    on I/O and disk throughput, once per second, and the lowest available RAM since start. Host views are rebuilt for every frame; this keeps what must outlive one frame."""
 
     def __init__(self, length=TREND_LENGTH):
         self.length = length
         self.clear()
 
     def clear(self):
-        self.series, self.lows, self.last = {}, {}, {}
+        self.series, self.lows, self.last, self.thermals, self.gpus = {}, {}, {}, {}, {}
         self.processes, self.more = {}, {}
 
     def track_processes(self, name, current, now):
@@ -89,20 +99,45 @@ class HostTrends:
             util = gpus[0].get('util') if gpus else None
             decode, prefill = slot_rates(host)
             series = self.series.setdefault(name, {key: collections.deque(maxlen=self.length)
-                                                   for key in ('util', 'decode', 'prefill')})
+                                                   for key in ('util', 'cpu', 'decode', 'prefill', 'io_stall',
+                                                               'read_bps', 'write_bps')})
+            cpu = hw.get('cpu')
+            second = host.get('second')
+            if second:                  # the probe's one-second readings, when fresh, over the 3-s hardware sample
+                cpu = second.get('cpu')
+                util = (second.get('gpu_util') or [None])[0] if gpus else None
+            storage = host.get('storage') or {}
+            # The engine's stall share when its cgroup is readable, else the host's (the row names which one).
+            stall = storage.get('engine_stall') if storage.get('engine') else storage.get('host_stall')
             if now - self.last.get(name, float('-inf')) >= 1:
                 self.last[name] = now
-                for key, value in (('util', util), ('decode', decode), ('prefill', prefill)):
+                for key, value in (('util', util), ('cpu', cpu), ('decode', decode), ('prefill', prefill),
+                                   ('io_stall', stall), ('read_bps', storage.get('read_bps')),
+                                   ('write_bps', storage.get('write_bps'))):
                     series[key].append(value)
             ram = hw.get('ram_available')
             low = self.lows.get(name)
             if ram is not None and (low is None or ram < low[0]):
                 self.lows[name] = (ram, now)
             host['trend'] = dict({key: list(values) for key, values in series.items()}, ram_low=self.lows.get(name))
+            # The temperature sensors a host has shown, so their LED fields keep their place while readings are missing.
+            seen = self.thermals.setdefault(name, [])
+            labels = [('GPU' if len(gpus) == 1 else f'GPU{i}') for i, g in enumerate(gpus)
+                      if g.get('temp', g.get('temperature')) is not None]
+            labels += ['CPU'] if (hw.get('cpu_thermal') or {}).get('temp') is not None else []
+            seen += [label for label in labels if label not in seen]
+            host['thermal_seen'] = list(seen)
+            # The GPUs a host has shown, so their rows keep their place (as —) while the host sends no readings.
+            if gpus:
+                self.gpus[name] = [dict(name=g.get('name'), device=g.get('device'), **({'gtt_total': None} if 'gtt_total' in g else {}))
+                                   for g in gpus]
+            host['gpus_seen'] = list(self.gpus.get(name) or [])
             if 'gpu_processes' in hw or name in self.processes:      # Linux hosts report their GPU processes
                 self.track_processes(name, hw.get('gpu_processes'), now)
                 host['process_rows'] = list(self.processes[name])
                 host['process_more'] = self.more.get(name, 0)
+                # No list from the host (disconnected or stale): the rows stay in place and are marked as old.
+                host['process_stale'] = 'gpu_processes' not in hw
 
 
 def inventory(path):
@@ -139,12 +174,80 @@ def inventory(path):
                     or endpoint.get('address', '127.0.0.1') not in ('127.0.0.1', '::1')
                     or ('key_file' in endpoint and not isinstance(endpoint['key_file'], str))
                     or ('group' in endpoint and not name(endpoint['group']))
+                    or ('client_url' in endpoint and not client_url_valid(endpoint['client_url']))
                     or not isinstance(endpoint.get('profiles', {}), dict)
                     or not all(name(k) and isinstance(u, str) and re.fullmatch(r'[A-Za-z0-9_.@-]{1,120}\.service', u)
                                for k, u in endpoint.get('profiles', {}).items())):
                 raise ValueError('Invalid or duplicate endpoint')
             endpoints.add(endpoint['name'])
     return config
+
+
+def client_url_valid(url):
+    """An http(s) URL with a host, as a client on this computer is configured to reach the endpoint."""
+    if not isinstance(url, str) or len(url) > 300 or any(not c.isprintable() or c.isspace() for c in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port                                      # raises on a port that is not a number
+    except ValueError:
+        return False
+    return parts.scheme in ('http', 'https') and bool(parts.hostname) and not parts.username and not parts.password
+
+
+def client_check_url(url, adapter):
+    """The light request InferDeck makes for a client URL: the server's own health route for llama.cpp and Gufo,
+    the model list for other OpenAI-style servers. A client URL may name a full route (`/v1/chat/completions`);
+    the check uses the part before `/v1`, the way a client builds its routes on a base URL."""
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path
+    base = path[:path.find('/v1')] if '/v1' in path else path
+    route = '/health' if adapter in ('llama.cpp', 'gufo') else '/v1/models'
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, base.rstrip('/') + route, '', ''))
+
+
+def client_target(url):
+    """host:port as the check line shows it."""
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port or (443 if parts.scheme == 'https' else 80)
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    return f'{host}:{port}'
+
+
+def failure_text(error, timeout):
+    """What went wrong on the way, as the operating system reported it; no guess about the cause."""
+    reason = getattr(error, 'reason', error)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return 'TLS certificate not trusted'
+    if isinstance(reason, ssl.SSLError):
+        return 'TLS failed'
+    if isinstance(reason, ConnectionRefusedError):
+        return 'connection refused'
+    if isinstance(reason, ConnectionResetError):
+        return 'connection reset'
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return f'no answer within {timeout} s'
+    if isinstance(reason, socket.gaierror):
+        return 'name not resolved'
+    if isinstance(reason, OSError) and reason.strerror:
+        return reason.strerror.rstrip('.').lower()[:60]
+    return type(reason).__name__
+
+
+def check_client(url, adapter, timeout=CLIENT_TIMEOUT):
+    """One GET from this computer to the endpoint's client URL, without credentials and without a proxy from the
+    environment. Any HTTP answer below 500 means the API was reached (401 and 403 too: no key is sent)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(client_check_url(url, adapter), headers={'User-Agent': 'InferDeck'})
+    start = time.monotonic()
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            code = response.status
+    except urllib.error.HTTPError as error:
+        code = error.code
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        return dict(ok=False, code=None, ms=None, text=failure_text(error, timeout))
+    return dict(ok=code < 500, code=code, ms=round(1000 * (time.monotonic() - start)), text=None)
 
 
 def journal_row(record, now):
@@ -182,7 +285,9 @@ def strata_row(record, now):
     """A finished request as Strata recorded it (/metrics "requests"). `time` is the request's start on the wall
     clock; `end` goes onto this process's monotonic clock like the Gufo journal rows."""
     end = record['time'] + (record.get('duration_s') or 0) - (time.time() - now)
-    status = {'stop': 'done', 'length': 'length', 'tool_calls': 'done', 'cancelled': 'cancelled'}.get(record.get('finish'), 'ended')
+    # PolyStrata names a cancelled request `cancel`, Strata `cancelled`: both read `cancel` in the table.
+    status = {'stop': 'done', 'length': 'length', 'tool_calls': 'done', 'cancelled': 'cancelled',
+              'cancel': 'cancelled'}.get(record.get('finish'), 'ended')
     prompt, reused = record.get('prompt_tokens'), record.get('reused') or 0
     new = prompt - reused if isinstance(prompt, int) else None
     seconds = record['prompt_ms'] / 1000 if isinstance(record.get('prompt_ms'), (int, float)) and record['prompt_ms'] > 0 else None
@@ -256,7 +361,7 @@ def direct_hosts(name, snap):
     if snap['gpu_at'] is not None and now-snap['gpu_at'] <= STALE_SECONDS:
         hw['gpus'] = list(hw.get('gpus', [])) + snap['gpus']
     local = dict(name=name, platform=platform.system(), state='', age=age, hardware=hw,
-                 endpoints=[], candidates=[], unified_memory=False)
+                 endpoints=[], candidates=[], unified_memory=False, discover=snap.get('discover'))
     unassigned = []
     for server in snap['servers']:
         if server['quiet']:
@@ -295,6 +400,8 @@ class RemoteEndpoint:
         self.gone = False           # a discovered listener that has ended; its block stays until replaced
         self.engine = None          # the engine that owned the port at the last sample, kept while it is stale
         self.journal = None         # finished requests from the engine's own journal (Gufo), newest first
+        self.instance = None        # (engine, PID) of the process that last owned the port, where the probe sees it
+        self.boundaries = []        # newest first: when another process took the port, and which engine it replaced
         self.strata = False         # the server has shown Strata's live block once; its "outside slots" row stays
 
     def ingest(self, now, data):
@@ -314,6 +421,14 @@ class RemoteEndpoint:
         self.data, self.at = data, now
         if data.get('engine'):
             self.engine = data['engine']
+        if data.get('engine') and type(data.get('owner_pid')) is int:
+            instance = (data['engine'], data['owner_pid'])
+            if self.instance is not None and instance != self.instance:
+                # Another process answers on this port: a restart, or another engine. The requests that ended
+                # before now belong to its predecessor; the recent table marks the place.
+                self.boundaries = ([dict(at=now, engine=self.instance[0], same=instance[0] == self.instance[0])]
+                                   + self.boundaries)[:BOUNDARY_KEEP]
+            self.instance = instance
         if isinstance(data.get('strata_live'), dict):
             self.strata = True
         if isinstance(data.get('journal'), list):
@@ -359,7 +474,7 @@ class RemoteEndpoint:
                       port=self.config['port'], age=age, state=state, image=bool(self.data.get('image')),
                       strata=self.strata, outside=None, group=self.config.get('group'), gone=self.gone,
                       embedding=bool(self.data.get('embedding')), last_models=self.data.get('models'),
-                      profiles=self.config.get('profiles') or {},
+                      profiles=self.config.get('profiles') or {}, boundaries=list(self.boundaries),
                       models=self.data.get('models') if fresh else None, slots=None, rates={},
                       kv_pool=self.data.get('kv_pool') if fresh and self.data.get('health') == 'ok' else None,
                       history=self.journal if self.journal is not None else
@@ -456,9 +571,11 @@ def end_probe(process, local=False):
 class RemoteHost:
     """A host read through the probe: over SSH, or, with `local` in its config, started on this computer."""
 
-    def __init__(self, config, source_factory, parse_metrics, discover=True, read_logs=True):
+    def __init__(self, config, source_factory, parse_metrics, discover=True, read_logs=True, origin=None):
         self.config = config
         self.local = bool(config.get('local'))
+        self.origin = origin or socket.gethostname()     # the computer InferDeck runs on, where client URLs are checked
+        self.clients = {e['name']: None for e in config['endpoints'] if e.get('client_url')}
         self.make_endpoint = lambda e: RemoteEndpoint(e, source_factory, parse_metrics)
         self.endpoints = {e['name']: self.make_endpoint(e) for e in config['endpoints']}
         self.discover = discover
@@ -466,9 +583,13 @@ class RemoteHost:
         self.discovery_available = None
         self.shown = {}             # group -> names of the endpoints shown last
         self.profiles, self.profiles_at = None, None     # the profile switcher's state as the probe read it
+        self.last_profile = {}      # endpoint -> the profile chosen when the switcher's state was last known
         self.lock = threading.Lock()
         self.state = 'starting' if self.local else 'connecting'
         self.at, self.hardware, self.process = None, {}, None
+        # CPU and GPU load and storage, once per second from the probe (the full hardware sample comes every three
+        # seconds); `storage_seen` keeps the storage rows in place once a host has reported them.
+        self.second, self.second_at, self.storage_last, self.storage_seen = None, None, None, False
 
     def ingest(self, topic, data, now):
         with self.lock:
@@ -477,6 +598,10 @@ class RemoteHost:
                 self.at, self.hardware = now, data
             elif topic == '!profiles':
                 self.profiles, self.profiles_at = data, now
+            elif topic == '!second':
+                self.second, self.second_at = data, now
+                if data.get('storage') is not None:
+                    self.storage_last, self.storage_seen = data['storage'], True
             elif topic == '!discovery':
                 self.discovery_available = data['available']
                 if self.discovery_available:
@@ -506,12 +631,18 @@ class RemoteHost:
         with self.lock:
             age = None if self.at is None else max(0, now - self.at)
             connected = self.state == 'connected'
-            return dict(name=self.config['name'], platform='Linux', age=age,
-                        state='' if self.local and connected else self.state,
+            second = (self.second if connected and self.second_at is not None
+                      and now - self.second_at <= STALE_SECONDS else None)
+            # A remote host's readings are taken on that host: the label says so, because they tell nothing about
+            # whether a client here reaches it (that is the client line under an endpoint).
+            state = '' if self.local and connected else 'SSH connected' if connected else self.state
+            return dict(name=self.config['name'], platform='Linux', age=age, state=state,
                         discovery_available=self.discovery_available if connected else None,
                         unified_memory=self.config.get('unified_memory', False),
                         led_ports=self.config.get('led_ports'),
                         hardware=self.hardware if connected and age is not None and age <= STALE_SECONDS else {},
+                        second=second, storage=(second or {}).get('storage'),
+                        storage_seen=self.storage_seen, storage_last=self.storage_last,     # labels while stale
                         endpoints=self.endpoint_views(now, connected, connected and self.profiles_at is not None
                                                       and now - self.profiles_at <= STALE_SECONDS))
 
@@ -525,7 +656,17 @@ class RemoteHost:
             states = {name: units.get(unit) for name, unit in view['profiles'].items()}
             view.update(discovered=isinstance(key, tuple), standby=False, alternatives=[], switching=None, no_profile=False,
                         profile=next((n for n, s in states.items() if s in ('active', 'activating', 'reloading')), None),
-                        profile_states=states)
+                        profile_states=states, client=None)
+            # While the switcher's state is unknown (disconnected, stale) the title keeps the profile last seen.
+            if profiles_fresh:
+                self.last_profile[key] = view['profile']
+            view['profile_last'] = None if profiles_fresh else self.last_profile.get(key)
+            if key in self.clients:
+                url = endpoint.config['client_url']
+                result = self.clients[key]
+                view['client'] = dict(origin=self.origin, target=client_target(url),
+                                      age=None if result is None else max(0, now - result['at']),
+                                      **(result or dict(ok=None, code=None, ms=None, text=None)))
             views.append(view)
         groups = {}
         for view in views:
@@ -565,12 +706,23 @@ class RemoteHost:
                 last['switching'] = self.profiles.get('target') or '?'
         return views
 
+    def watch_clients(self, stop, check=check_client):
+        """Checks each client URL from this computer, independent of the probe: the probe can be connected while a
+        client here cannot reach the API (a missing tunnel), and the other way round."""
+        configs = {e['name']: e for e in self.config['endpoints'] if e['name'] in self.clients}
+        while not stop.is_set():
+            for name, config in configs.items():
+                result = check(config['client_url'], config['adapter'])
+                with self.lock:
+                    self.clients[name] = dict(result, at=time.monotonic())
+            if stop.wait(CLIENT_INTERVAL):
+                break
+
     def run(self, stop):
-        endpoints = [dict(e, engine_log=self.read_logs and e.get('engine_log', False)) for e in self.config['endpoints']]
-        options = dict(endpoints=endpoints, discover=self.discover,
-                       discover_engine_logs=self.read_logs and self.config.get('discover_engine_logs', False),
-                       profile_lock=self.config.get('profile_lock'), profile_log=self.config.get('profile_log'))
-        config = base64.b64encode(json.dumps(options).encode()).decode()
+        if self.clients:
+            threading.Thread(target=self.watch_clients, args=(stop,), name='clients ' + self.config['name'],
+                             daemon=True).start()
+        config = base64.b64encode(json.dumps(self.probe_options()).encode()).decode()
         command = self.command(config)
         while not stop.is_set():
             try:
@@ -602,6 +754,14 @@ class RemoteHost:
                         endpoint.valid = False
             if stop.wait(5):
                 break
+
+    def probe_options(self):
+        """What the probe on the host is told. The client URL is this computer's business; the host never sees it."""
+        endpoints = [dict({k: v for k, v in e.items() if k != 'client_url'},
+                          engine_log=self.read_logs and e.get('engine_log', False)) for e in self.config['endpoints']]
+        return dict(endpoints=endpoints, discover=self.discover,
+                    discover_engine_logs=self.read_logs and self.config.get('discover_engine_logs', False),
+                    profile_lock=self.config.get('profile_lock'), profile_log=self.config.get('profile_log'))
 
     def command(self, config):
         """The probe's command line: the same interpreter flags and stdin feed here and over SSH."""

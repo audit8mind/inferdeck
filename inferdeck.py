@@ -26,7 +26,7 @@ import time
 import urllib.parse
 from ctypes import byref, c_double, c_int, c_longlong, c_size_t, c_uint, c_ulong, c_ulonglong, c_ushort, c_void_p, c_wchar_p, sizeof
 
-VERSION = '0.6.1'
+VERSION = '0.7.0'
 WINDOWS = sys.platform == 'win32'
 LINUX = sys.platform.startswith('linux')
 if WINDOWS:
@@ -68,7 +68,7 @@ def duration(seconds, approx=False):
 def rate_text(value):
     if value is None:
         return '—'
-    return f'{value:.1f}' if value < 1000 else f'{value:.0f}'
+    return f'{value:.1f}' if value < 999.95 else f'{value:.0f}'      # 999.96 reads 1000, not 1000.0
 
 
 def percent(part, whole):
@@ -975,7 +975,8 @@ class LlamaCppSource:
             finish = record.get('finish')
             figures = dict(source='metrics', input=total, cached=cached, new=new, output=output, output_exact=output is not None,
                            ctx_end=None if total is None or output is None else total+output,
-                           status='done' if finish in (None, 'stop', 'tool_calls') else str(finish),
+                           status='done' if finish in (None, 'stop', 'tool_calls') else
+                           'cancelled' if finish == 'cancel' else str(finish),     # PolyStrata's word for it
                            hit_rate=record.get('hit_rate'), drafts=(as_int(record.get('drafts_accepted')), as_int(record.get('drafts_offered'))))
             if isinstance(record.get('duration_s'), (float, int)):
                 figures['server_elapsed'] = record['duration_s']
@@ -1935,7 +1936,8 @@ class Monitor:
         self.overview_available = os.path.isfile(os.path.join(os.path.dirname(__file__), 'infrastructure.py'))
         if self.inventory:
             from infrastructure import RemoteHost
-            self.hosts = [RemoteHost(host, LlamaCppSource, parse_prometheus, not options.no_discover, not options.no_server_log)
+            self.hosts = [RemoteHost(host, LlamaCppSource, parse_prometheus, not options.no_discover, not options.no_server_log,
+                                     origin=self.inventory['local'])
                           for host in self.inventory['hosts']]
         self.host_name = self.inventory['local'] if self.inventory else socket.gethostname()
         # On Linux this computer is read by the probe that serves the SSH hosts, started here without SSH: it knows
@@ -2464,6 +2466,7 @@ class Monitor:
             adapters = (self.gpu_memory or {}).get('adapters') or {}
             adapter = max(adapters.values(), key=lambda a: a['dedicated'], default=None)
             snap = dict(now=now, wall_offset=self.wall_offset(), started=self.started, gpus=gpus,
+                        discover=not self.options.no_discover,
                         local_host=self.host_name if self.overview_available else None, overview_default=bool(self.inventory),
                         memory_at=self.last_memory_at, gpu_at=self.last_gpu_at, sensors_at=self.sensors_at, hosts=[],
                         system=dict(self.system), own=dict(self.own), processes=processes, servers=servers,
@@ -2778,7 +2781,8 @@ def bar(fraction, width, colour, marks=()):
 
 # Retro LED digits: 3x5 pixel glyphs drawn with half blocks, three terminal rows high.
 # Unlit segments of a ghost "8" stay faintly visible, like an old seven-segment display.
-LED_GHOST, LED_GHOST_BG = '\x1b[38;5;235m', '\x1b[48;5;235m'   # barely above the background
+FAINT = '\x1b[38;5;238m'           # missing readings in graphs: present, but quieter than text
+LED_GHOST, LED_GHOST_BG = '\x1b[38;5;234m', '\x1b[48;5;234m'   # barely above the background
 LED_FONT = {
     '0': ('###', '#.#', '#.#', '#.#', '###'), '1': ('..#', '..#', '..#', '..#', '..#'),
     '2': ('###', '..#', '###', '#..', '###'), '3': ('###', '..#', '###', '..#', '###'),
@@ -2934,7 +2938,7 @@ def spark(values, width, colour, top=None):
     cells = []
     for value in values:
         if value is None:
-            cells.append(GREY+'·'+colour)
+            cells.append(FAINT+'·'+colour)
         elif value <= 0:
             cells.append(' ')
         else:
@@ -2967,6 +2971,127 @@ class Frame:
         return body+[' '*width]*(height-len(body)-len(tail))+tail
 
 
+# The host grid: name, value now, then the graph or bar column. The value column holds the widest value the grid
+# formats (`134.0 tok/s`, `12345 tok/s`, `100.0 MiB/s`), so every graph starts and ends in the same columns.
+GRID_LABEL, GRID_NOW = 11, 11
+
+
+def grid_text(label, now, cells, detail=''):
+    """One row of the host grid. `now` is right-aligned by its visible width, so colours do not shift columns."""
+    text = f'  {label:<{GRID_LABEL}}{" " * max(0, GRID_NOW - visible(now))}{now}  {cells}'
+    return text + (f'   {detail}' if detail else '')
+
+
+ENGINE_NAMES = {'gufo': 'Gufo', 'strata': 'Strata', 'ninfer': 'NInfer', 'ollama': 'Ollama', 'polystrata': 'PolyStrata'}
+
+
+def short_gpu_name(name):
+    """The identifying part of a GPU's name: `RTX 5060 Laptop`, `Radeon 8060S`."""
+    if not name:
+        return name
+    for prefix in ('NVIDIA ', 'GeForce ', 'AMD '):
+        name = name[len(prefix):] if name.startswith(prefix) else name
+    for suffix in (' Graphics', ' GPU'):
+        name = name[:-len(suffix)] if name.endswith(suffix) else name
+    return name
+
+
+def host_grid(frame, host, trend, width, wall_offset=0.0):
+    """A host's readings in one grid: name, the value now, the last N seconds or a capacity bar, details.
+
+    Every graph shows the same one-second samples in the same columns, so a drop in decode can be read against
+    GPU, CPU and I/O stalls of the same seconds; the value now is the graph's newest sample. Capacity bars all
+    show the used share, the available amount is beside them. Temperatures are in the LED digits. Rows keep their
+    place; a missing value reads —."""
+    hw = host.get('hardware') or {}
+    graph = 24 if width >= 140 else 16 if width >= 110 else 10
+    empty = FAINT + '·' * graph + RESET
+
+    def latest(key):
+        values = trend.get(key) or []
+        return values, (values[-1] if values else None)
+
+    def share(value, digits=0):
+        return '—' if value is None else f'{value:.{digits}f}%'
+
+    def capacity(used, total):
+        return bar(used/total, graph, CYAN) if used is not None and total else empty
+
+    def size(value):
+        return f'{value/MIB:.1f} MiB' if value is not None and value < GIB/10 else f'{gib(value)} GiB'
+
+    frame.add(3.5, f'  {"":<{GRID_LABEL}}{GREY}{"now":>{GRID_NOW}}  last {graph} s{RESET}')
+    # Without readings (stale, reconnecting) the GPUs last seen keep their rows, every value —.
+    gpus = hw.get('gpus') or [dict(g) for g in host.get('gpus_seen') or []]
+    for index, gpu in enumerate(gpus or [{}]):
+        device = short_gpu_name(gpu.get('name')) or ('AMDGPU ' + gpu['device'] if gpu.get('device') else '')
+        watts = gpu['watts'] if gpu.get('watts') is not None else gpu.get('power')    # Linux probe / NVML
+        # On an APU the reading is the whole SoC's (CPU included), so it keeps its name; a GPU's own is just watts.
+        power = f'{"SoC " if host.get("unified_memory") else ""}{watts:.1f} W' if watts is not None else ''
+        detail = '   '.join(filter(None, (power, device)))
+        if index == 0:
+            values, now = latest('util')
+            frame.add(3, grid_text('GPU', share(now), spark(values, graph, CYAN, 100), detail))
+        else:                                   # further GPUs: the value now, no history
+            frame.add(3, grid_text(f'GPU{index}', share(gpu.get('util')), empty, detail))
+    values, now = latest('cpu')
+    frame.add(3, grid_text('CPU', share(now), spark(values, graph, BLUE, 100)))
+    for key, colour in (('decode', GREEN), ('prefill', YELLOW)):
+        values, now = latest(key)
+        frame.add(3.5, grid_text(key, f'{rate_text(now)} tok/s', spark(values, graph, colour)))
+    storage = host.get('storage')
+    named = storage or host.get('storage_last') or {}
+    if host.get('storage_seen'):
+        values, now = latest('io_stall')
+        top = max([10.0] + [v for v in values[-graph:] if v is not None])     # the window's peak, at least 10 %
+        who = named.get('engine')
+        label = f'{ENGINE_NAMES.get(who, who)} I/O' if who else 'Host I/O'
+        label = label if len(label) < GRID_LABEL else 'Engine I/O'
+        detail = f'Host I/O {share((storage or {}).get("host_stall"), 1)}' if who else ''
+        frame.add(3.5, grid_text(label, share(now, 1), spark(values, graph, MAGENTA, top), detail))
+        # Read and write throughput of the physical disks, one graph each on one scale (the window's peak of both,
+        # at least 10 MiB/s), operations and time per operation in fixed columns beside them.
+        devices = named.get('devices') or []
+        kind = 'NVMe' if devices and all(d.startswith('nvme') for d in devices) else 'disk'
+        kind += f'×{len(devices)}' if len(devices) > 1 else ''
+        s = storage or {}
+        series = {d: latest(d + '_bps')[0] for d in ('read', 'write')}
+        top = max([10.0 * MIB] + [v for d in series for v in series[d][-graph:] if v is not None])
+
+        def field(value, size, form):
+            return f'{"—" if value is None else form(value):>{size}}'
+        for direction in ('read', 'write'):
+            values = series[direction]
+            now = values[-1] if values else None
+            rate = field(now, 4, lambda v: f'{v/MIB:.1f}' if v < 100 * MIB else f'{v/MIB:.0f}') + ' MiB/s'
+            detail = (f'{field(s.get(direction + "_iops"), 7, lambda v: tok(round(v)))} IOPS'
+                      f'   await {field(s.get(direction + "_ms"), 5, lambda v: f"{v:.2f}" if v < 10 else f"{v:.1f}")} ms')
+            if direction == 'read':
+                detail += (f'   QD {field(s.get("queue"), 5, lambda v: f"{v:.1f}")}'
+                           f'   {field(s.get("temp"), 3, lambda v: f"{v:.0f}")}°C')
+            text = grid_text(f'{kind} {direction}', rate, spark(values, graph, MAGENTA, top), detail)
+            frame.add(3.5, GREY + text + RESET if storage is None else text)   # stale: in place, greyed
+    total, available = hw.get('ram_total'), hw.get('ram_available')
+    used = total - available if total is not None and available is not None else None
+    detail = f'/ {gib(total)} GiB   avail {reserve_colour(available)}{gib(available)} GiB{RESET}'
+    low = trend.get('ram_low')
+    if low is not None:
+        # The lowest available RAM since InferDeck started (or `r`), with the time it was seen.
+        detail += f'   min {reserve_colour(low[0])}{gib(low[0])} GiB{RESET} {GREY}{clock(low[1] + wall_offset)[:5]}{RESET}'
+    frame.add(3, grid_text('RAM', f'{gib(used)} GiB', capacity(used, total), detail))
+    for index, gpu in enumerate(gpus):
+        suffix = str(index) if len(gpus) > 1 else ''
+        vram = (gpu.get('vram_used'), gpu.get('vram_total'))
+        if 'gtt_total' in gpu:
+            gtt = (gpu.get('gtt_used'), gpu.get('gtt_total'))
+            # On a unified-memory host GTT is what the model and its contexts use; VRAM is a small reserved pool.
+            main, other = (('GTT', gtt), ('VRAM', vram)) if host.get('unified_memory') else (('VRAM', vram), ('GTT', gtt))
+            detail = f'/ {gib(main[1][1])} GiB   {GREY}{other[0]} {gib(other[1][0])}/{gib(other[1][1])} GiB{RESET}'
+            frame.add(3, grid_text(main[0] + suffix, size(main[1][0]), capacity(*main[1]), detail))
+        else:
+            frame.add(3, grid_text('VRAM' + suffix, size(vram[0]), capacity(*vram), f'/ {gib(vram[1])} GiB'))
+
+
 def host_led_rows(host, width, ghost):
     """Use the same LED glyphs and measured slot rates as the local detail view."""
     hw = host['hardware']
@@ -2974,15 +3099,18 @@ def host_led_rows(host, width, ghost):
     for index, gpu in enumerate(hw.get('gpus', [])):
         temperatures.append(('GPU' if len(hw['gpus']) == 1 else f'GPU{index}', gpu))
     temperatures.append(('CPU', hw.get('cpu_thermal', {})))
+    readings = {label: sensor.get('temp', sensor.get('temperature')) for label, sensor in temperatures}
+    sensors = dict(temperatures)
+    # A sensor the host has shown keeps its field while its reading is missing (stale, reconnecting): unlit digits
+    # in the same width, so the slot LEDs beside it do not reflow.
+    labels = list(dict.fromkeys(list(host.get('thermal_seen') or []) + [l for l, v in readings.items() if v is not None]))
     thermal = []
-    for label, sensor in temperatures:
-        temp = sensor.get('temp', sensor.get('temperature'))
-        if temp is None:
-            continue
-        colour = level(temp, sensor['warn'], sensor['alarm']) if 'warn' in sensor and 'alarm' in sensor else CYAN
+    for label in labels:
+        temp, sensor = readings.get(label), sensors.get(label) or {}
+        colour = (level(temp, sensor['warn'], sensor['alarm']) if temp is not None and 'warn' in sensor and 'alarm' in sensor
+                  else CYAN if temp is not None else GREY)
         glyph = led_temperature(temp, colour, ghost)
-        detail = 'Tctl' if sensor.get('sensor') == 'Tctl' else ''
-        thermal.append([f'{line} {suffix:<5}' for line, suffix in zip(glyph, [label, '°C', detail])])
+        thermal.append([f'{line} {suffix:<5}' for line, suffix in zip(glyph, [label, '°C', ''])])
     fields = []
     endpoints = host['endpoints']
     if host.get('led_ports') is not None:
@@ -2993,6 +3121,9 @@ def host_led_rows(host, width, ghost):
         tests = [ep for ep in endpoints if ep.get('discovered') and not ep.get('gone') and ep.get('port') not in order
                  and not ep.get('embedding') and not ep.get('image')]
         endpoints = sorted((ep for ep in endpoints if ep.get('port') in order), key=lambda ep: order[ep['port']]) + tests
+    shown = [ep for ep in endpoints if ep.get('slots') and not (ep.get('standby') or ep.get('no_profile')
+             or (ep.get('discovered') and ep.get('gone')))]
+    several = len(shown) > 1          # a fixed set by configuration and running servers, not by activity
     for ep in endpoints:
         if ep.get('standby') or ep.get('no_profile') or (ep.get('discovered') and ep.get('gone')):
             continue            # a profile in standby, a group without a chosen profile or an ended test server
@@ -3000,14 +3131,15 @@ def host_led_rows(host, width, ghost):
             # Every slot keeps its field, so the layout does not move when a request starts or ends.
             phase = slot.get('activity') or slot.get('phase')
             busy = slot.get('observed', slot.get('running'))
-            label = f':{ep["port"]}' if ep.get('port') else str(ep['name'])
+            label = (f':{ep["port"]} ' if ep.get('port') else f'{ep["name"]} ') if several else ''
             if busy and phase in ('prefill', 'decode'):
                 colour = GREEN if phase == 'decode' else COLD_BLUE if hard_cold_prefill(slot) else YELLOW
                 glyph, caption = led_number(slot.get(phase + '_rate'), colour, ghost), phase.upper()
             else:
                 glyph = led_number(None, GREY, ghost)
                 caption = 'IDLE' if busy is False else (phase or 'unknown').upper()
-            fields.append((glyph, [caption, '~tok/s', f'{label} slot {slot["id"]}']))
+            rate = busy and phase in ('prefill', 'decode')
+            fields.append((glyph, [caption, '~tok/s' if rate else '', f'{label}#{slot["id"]}']))
     # Thermals keep their place on the right of the first row. Every slot keeps its field: the fields share one
     # width and fill a fixed grid, row by row in slot order, so only the window width decides where a field sits.
     right = []
@@ -3021,10 +3153,13 @@ def host_led_rows(host, width, ghost):
         return []
     # Right-align the digits in one LED width (a ghost 8888. is wider than a rate), so the columns line up.
     led = max((visible(line) for glyph, _ in fields for line in glyph), default=0)
-    fields = [[' ' * (led - visible(line)) + f'{line} {suffix}' for line, suffix in zip(glyph, captions)]
+    # Captions in one width (ASSIGNED is the longest phase), so a field does not widen when its phase changes.
+    fields = [[' ' * (led - visible(line)) + f'{line} {suffix:<8}' for line, suffix in zip(glyph, captions)]
               for glyph, captions in fields]
     size = max((max(map(visible, field)) for field in fields), default=0)
     per_row = max(1, (available + 3) // (size + 3))
+    # Rows of equal length (four slots in two rows of two, not three and one); only width and slot count decide.
+    per_row = -(-len(fields) // -(-len(fields) // per_row)) if fields else per_row
     temps = ['   '.join(fit(field[i], s) for field, s in right) for i in range(3)]
     rows = []
     for start in range(0, max(1, len(fields)), per_row):
@@ -3051,8 +3186,8 @@ RECENT_ROWS_MIN = 3                 # a short window shrinks every history down 
 
 
 def task_text(task):
-    """A request number (llama.cpp, Gufo) with digit grouping; an engine's own request id (Strata) as it is."""
-    return tok(task) if isinstance(task, int) or task is None else str(task)[:7]
+    """A request number (llama.cpp, Gufo) as plain digits, an engine's own request id (Strata) as it is."""
+    return '—' if task is None else str(task)[:7]
 
 
 def image_details(row):
@@ -3069,7 +3204,7 @@ def image_details(row):
     for label, key in (('encode', 'encode_s'), ('denoise', 'denoise_s'), ('vae', 'vae_s')):
         if row.get(key) is not None:
             parts.append(f'{label} {duration(row[key])}')
-    return ' · '.join(parts)
+    return '   '.join(parts)
 
 
 def outside_slots_text(outside):
@@ -3082,44 +3217,57 @@ def outside_slots_text(outside):
         prompt = f'{tok(read)} / {tok(outside.get("total") or outside.get("prompt"))}' if read is not None else tok(outside.get('prompt'))
         return (f'outside slots{count}  {YELLOW}reading{RESET}   prompt {prompt}'
                 f'   prefill {rate_text(outside.get("rate"))} tok/s')
-    detail = f' · {outside["detail"]}' if outside.get('detail') else ''
+    detail = f', {outside["detail"]}' if outside.get('detail') else ''
     limit = f' / {tok(outside["max_tokens"])}' if outside.get('max_tokens') else ''
     reused = f' (reused {tok(outside["reused"])})' if outside.get('reused') else ''
     return (f'outside slots{count}  {GREEN}{outside.get("state") or "running"}{detail}{RESET}'
-            f'   in {tok(outside.get("prompt"))}{reused}   out {tok(outside.get("generated"))}{limit}'
+            f'   prompt {tok(outside.get("prompt"))}{reused}   output {tok(outside.get("generated"))}{limit}'
             f'   decode {rate_text(outside.get("rate"))} tok/s')
 
 
+SOURCES = {'log': 'log', 'metrics': 'metrics', 'slots': 'poll', 'journal': 'journal', 'strata': 'strata'}
+
+
+RESULT_WORDS = {'limit': 'limit', 'length': 'length', 'truncated': 'trunc', 'done': '', 'cancelled': 'cancel',
+                'embed': 'embed', 'image': 'image', 'failed': 'failed'}
+
+
+def result_word(row):
+    """How a request ended, in one word; a normal end has none."""
+    return RESULT_WORDS.get(row.get('status'), 'ended')
+
+
+def row_timing(row):
+    """The engine-reported duration, `~` for one observed by polling."""
+    if row.get('server_elapsed') is not None and (row.get('status') == 'embed' and row['server_elapsed'] < 10
+                                                  or row.get('kind') == 'image' and row['server_elapsed'] < 1):
+        return f'{row["server_elapsed"]*1000:.0f} ms'           # embedding latencies are mostly below a second
+    if row.get('server_elapsed') is not None:
+        return duration(row['server_elapsed'])
+    if row.get('observed_span') is not None:
+        return '~' + duration(row['observed_span'])
+    return '—'
+
+
 def recent_table_rows(recent, width, wall_offset=0.0):
-    """Finished requests as an aligned table: header first, then one row per request (newest first). A terminal
-    narrower than the header gets the two-line form instead."""
-    header = (f'    {"recent":<6} {"ended":>8} {"#":>2} {"req":>7} {"time":>8}  {"src":<7} {"in":>7} {"cached":>8}'
-              f' {"new":>7} {"prefill":>8} {"out":>7} {"decode":>7}  tok/s')
+    """Finished requests as an aligned table: header first, then one row per request (newest first), and where
+    the rows come from (named once, in the header). A normal end leaves the first column empty; it names only
+    other outcomes (length, limit, cancel, ...). A terminal narrower than the header gets the two-line form."""
+    header = (f'    {"result":<6} {"ended":>8} {"req":>7} {"dur":>8} {"prompt":>7} {"reuse":>8} {"fresh":>7}'
+              f' {"prefill":>8} {"output":>7} {"decode":>7} {"TTFT":>7}')
     rows = []
     for row in recent:
-        status = {'limit': 'limit', 'length': 'length', 'truncated': 'trunc', 'done': 'done',
-                  'cancelled': 'cancel', 'embed': 'embed', 'image': 'image', 'failed': 'failed'}.get(row.get('status'), 'ended')
-        source = row.get('source')
-        basis = 'log' if source == 'log' else 'poll' if source == 'slots' else str(source)
-        if row.get('server_elapsed') is not None and (row.get('status') == 'embed' and row['server_elapsed'] < 10
-                                                      or row.get('kind') == 'image' and row['server_elapsed'] < 1):
-            timing = f'{row["server_elapsed"]*1000:.0f} ms'           # embedding latencies are mostly below a second
-        elif row.get('server_elapsed') is not None:
-            timing = duration(row['server_elapsed'])
-        elif row.get('observed_span') is not None:
-            timing = '~' + duration(row['observed_span'])
-        else:
-            timing = '—'
+        status = result_word(row)
+        timing = row_timing(row)
+        ended = clock(row['end'] + wall_offset) if row.get('end') is not None else '—'
         if row.get('kind') == 'image':
-            ended = clock(row['end'] + wall_offset) if row.get('end') is not None else '—'
-            rows.append(f'    {status:<6} {ended:>8} {row["slot"]:>2} {task_text(row["task"]):>7} {timing:>8}  {basis:<7}'
-                        f' {image_details(row)}')
+            rows.append(f'    {status:<6} {ended:>8} {task_text(row["task"]):>7} {timing:>8}  {image_details(row)}')
             continue
         share = percent(row.get('cached'), row.get('input'))
         kind = row_prefill_kind(row)
         cached = f"{'—' if share is None else f'{share:.1f}%':>6} {PREFILL_KIND_STYLE[kind]}{kind}{RESET}"
         new, output = tok(row.get('new')), tok(row.get('output'))
-        if source == 'slots' and row.get('input') is None:
+        if row.get('source') == 'slots' and row.get('input') is None:
             new = ('≥' + new) if row.get('new') else '—'
         if not row.get('output_exact'):
             output = ('≥' + output) if row.get('output') else '—'
@@ -3132,19 +3280,40 @@ def recent_table_rows(recent, width, wall_offset=0.0):
             prefill = f"{GREY}{'(' + prefill + ')':>8}{RESET}"    # under one batch: start-up cost, not throughput
         else:
             prefill = f'{prefill:>8}'
-        ended = clock(row['end'] + wall_offset) if row.get('end') is not None else '—'
-        line = (f'    {status:<6} {ended:>8} {row["slot"]:>2} {task_text(row["task"]):>7} {timing:>8}  {basis:<7}'
-                f' {tok(row.get("input")):>7} {cached} {new:>7} {prefill} {output:>7} {rate("decode"):>7}')
-        extras = []
-        if row.get('engine_first_token_s') is not None:
-            extras.append(f'engine 1st {duration(row["engine_first_token_s"])}')
-        if row.get('repeat_coverage') is not None:
-            extras.append(f'repeat {row["repeat_coverage"]:.1%}')
-        for extra in extras:
-            if visible(line) + len(extra) + 2 <= width:
-                line += '  ' + extra
+        first = row.get('engine_first_token_s')
+        line = (f'    {status:<6} {ended:>8} {task_text(row["task"]):>7} {timing:>8}'
+                f' {tok(row.get("input")):>7} {cached} {new:>7} {prefill} {output:>7} {rate("decode"):>7}'
+                f' {"—" if first is None else duration(first):>7}')
+        if row.get('repeat_coverage') is not None and visible(line) + 16 <= width:
+            line += f'  repeat {row["repeat_coverage"]:.1%}'
         rows.append(line)
-    return header, rows
+    sources = list(dict.fromkeys(SOURCES.get(r.get('source'), str(r.get('source'))) for r in recent))
+    return header, rows, ', '.join(sources)
+
+
+def mark_boundaries(recent, rows, boundaries, wall_offset, limit):
+    """The recent table with one grey line where another process took over the port (a restart, or another
+    engine): the requests below it are its predecessor's. The line takes a row of the table, so the table keeps
+    its height; a line with nothing below it is left out."""
+    if not boundaries or not rows:
+        return rows
+    pending = sorted(boundaries, key=lambda b: b['at'], reverse=True)
+    marked = []
+    for row, text in zip(recent, rows):
+        crossed = None
+        while pending and row['end'] < pending[0]['at']:
+            crossed = pending.pop(0)        # of several changes without a request between them, the oldest
+        if crossed:
+            when = clock(crossed['at'] + wall_offset)
+            engine = ENGINE_NAMES.get(crossed['engine'], crossed['engine'])
+            what = (f'{engine} restarted, rows below are from before' if crossed['same'] else
+                    f'another server answers here, rows below are from {engine}')
+            marked.append(f'    {GREY}── {when} {what} ──{RESET}')
+        marked.append(text)
+    marked = marked[:limit]
+    if marked and marked[-1].startswith(f'    {GREY}── '):
+        marked[-1] = ''
+    return marked
 
 
 def infrastructure_frame(snap, width, height, ui):
@@ -3183,17 +3352,43 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         return '  ' + bar(used/total, 12, CYAN)
 
     def endpoint(label, state, model, slots, rates, history, pool, age=None, model_file=None, image=False,
-                 strata=False, outside=None, embedding=False, alternatives=(), switching=None):
+                 strata=False, outside=None, embedding=False, alternatives=(), switching=None, client=None,
+                 boundaries=(), shown_label=None):
         colour = GREEN if state in ('ready', 'ready · image generation', 'ready · embeddings') else YELLOW
         if switching:
             state, colour = f'switching to {switching}', YELLOW
-        sampled = f'{GREY} · {duration(age)} ago{RESET}' if age is not None and 'stale' in state else ''
+        sampled = f'{GREY} {duration(age)} ago{RESET}' if age is not None and 'stale' in state else ''
+        if embedding and state.startswith('ready'):
+            state = 'ready'                     # the title already says Embeddings
+        state = state.replace(' · ', ', ')      # `ready, metrics unavailable`: fields stay three spaces apart
         model = ''.join(c for c in (model or '—') if c.isprintable())
-        model_text = f'{GOLD}{model}{RESET}' if model != '—' else model
-        frame.add(2, f'  {BOLD}{label}{RESET}  {colour}{state}{RESET}{sampled}  {model_text}')
+        model_text = model
+        # One status line: state, slot occupancy, whether this computer reaches the endpoint, the served names.
+        busy_text = ''
+        if slots is not None:
+            busy = [s for s in slots if s.get('observed', s.get('running')) is True]
+            count = len(busy) if all(s.get('observed') is not None for s in slots) else None
+            busy_text = f'   {tok(count)}/{len(slots)} busy'
+        client_part = f'   {client_text(client, STALE_SECONDS)}' if client else ''
+        title = (f'  {shown_label or BOLD + label + RESET}   {colour}{state}{RESET}{sampled}{busy_text}{client_part}'
+                 + (f'   {model_text}' if model != '—' else ''))
+        recent = sorted((r for r in history if r.get('end') is not None and r.get('status') not in ('lost', 'unseen')),
+                        key=lambda r: r['end'], reverse=True)
+        if embedding:
+            # Embedding requests last milliseconds: one fixed line with the last request, whatever the activity.
+            last = recent[0] if recent else None
+            summary = ''
+            if last is not None:
+                elapsed = last.get('server_elapsed')
+                timing = '—' if elapsed is None else f'{elapsed*1000:.0f} ms' if elapsed < 10 else duration(elapsed)
+                summary = (f'   {GREY}last{RESET} {clock(last["end"] + snap["wall_offset"])}   {timing}'
+                           f'   {tok(last.get("input"))} tokens')
+            frame.add(2, title + summary)
+            return
+        frame.add(2, title)
         if alternatives:
             # Another profile of this place whose unit failed or is stopping; profiles at rest are not named.
-            frame.add(3, f'    {RED}profile{RESET}  ' + ' · '.join(alternatives))
+            frame.add(3, f'    {RED}profile{RESET}  ' + ', '.join(alternatives))
         if model_file and model_file != model:
             filename = ''.join(c for c in model_file if c.isprintable())
             frame.add(3, f'    Weights  {filename}')
@@ -3208,58 +3403,59 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
                              + (f' {colour}{100*share:.1f}%{RESET}' if share is not None else ''))
             else:
                 frame.add(3, f'    Shared KV pool  {tok(pool)} cells')
-        # Live state first, then the finished requests below it.
+        # Live state first, then the finished requests below it. A server without slots (stopped, or an engine
+        # without /slots) has no slot rows; the status line says what it is.
         if slots is None and image:
-            frame.add(6, f'    {GREY}image generation · no slots or token counters, finished images from the journal{RESET}')
-        elif slots is None:
-            frame.add(6, f'    {GREY}slots —   context —   rates —{RESET}')
-        else:
-            busy = [s for s in slots if s.get('observed', s.get('running')) is True]
-            count = len(busy) if all(s.get('observed') is not None for s in slots) else None
-            if embedding:
-                frame.add(3, f'    Slots {tok(count)} busy / {len(slots)}   {GREY}embeddings · requests from the engine log{RESET}')
-            else:
-                frame.add(3, f'    Slots {tok(count)} busy / {len(slots)}   Last server prefill {rate_text(rates.get("prompt"))}'
-                          f'   decode {rate_text(rates.get("gen"))} tok/s')
+            frame.add(6, f'    {GREY}image generation: no slots or token counters; finished images from the journal{RESET}')
+        elif slots is not None:
+            sizes = {s.get('n_ctx') for s in slots}
+            limit = next(iter(sizes)) if pool is None and len(sizes) == 1 else None
+            head = (f'context / {tok(limit)}' if limit else 'context tokens' if pool is not None else 'context')
+            fill = 11 if width >= 100 and pool is None else 0
+            frame.add(4, f'    {GREY}{"slot":<5} {"phase":<9}{head:<{fill + 16}}{"prefix":>9}{"fresh":>9}'
+                         f'{"req":>9}{RESET}')
             for slot in slots:
-                slot_rows(slot, pool, detail=not embedding)
+                slot_row(slot, pool, fill)
         if strata:
             # Always present for a Strata server, so nothing moves when a request runs outside its slots.
             frame.add(4, '    ' + outside_slots_text(outside))
         # The last finished requests stay until newer ones replace them. The block keeps its height and fills
         # with older requests as they accumulate.
-        rows_here = min(history_rows, RECENT_ROWS_MIN) if embedding else history_rows   # short requests, few rows
-        recent = sorted((r for r in history if r.get('end') is not None and r.get('status') not in ('lost', 'unseen')),
-                        key=lambda r: r['end'], reverse=True)[:rows_here]
-        header, rows = recent_table_rows(recent, width, snap['wall_offset'])
+        recent = recent[:history_rows]
+        header, rows, source = recent_table_rows(recent, width, snap['wall_offset'])
+        rows = mark_boundaries(recent, rows, boundaries, snap['wall_offset'], history_rows)
         if (recent or slots is not None or image) and visible(header) <= width:
             blocks.append(label)
+            if source and visible(header) + len(source) + 3 <= width:
+                header += f'   {source}'
             frame.add(4.2, GREY + header + RESET, f'recent:{label}:title')   # dropped with the last of its rows
-            for index in range(rows_here):
+            for index in range(history_rows):
                 text = rows[index] if index < len(rows) else (
                     f'    {GREY}no finished request since InferDeck started{RESET}' if index == 0 else '')
                 frame.add(4.2+index/100, text, f'recent:{label}')
             recent = []
+        if recent:
+            # Narrower than the table: the table's words, one or two lines per request, the sources once above.
+            sources = ', '.join(dict.fromkeys(SOURCES.get(r.get('source'), str(r.get('source'))) for r in recent))
+            frame.add(4.2, f'    {GREY}recent requests   {sources}{RESET}', f'recent:{label}:title')
         for index, row in enumerate(recent):
-            source = row.get('source')
-            elapsed = row.get('server_elapsed')
-            timing = ('server ' + duration(elapsed)) if elapsed is not None else ('observed ~' + duration(row['observed_span'])
-                      if row.get('observed_span') is not None else 'time —')
-            basis = 'log' if source == 'log' else '~poll' if source == 'slots' else str(source)
             priority = 4.2+index/10
-            outcome = {'limit': 'Token limit', 'length': 'Ended (length)', 'truncated': 'Truncated',
-                       'done': 'Done'}.get(row.get('status'), 'Ended')
-            title = f'    {outcome} #{row["slot"]} req {task_text(row["task"])} [{basis}]  {timing}'
+            word = result_word(row)
+            ended = clock(row['end'] + snap['wall_offset']) if row.get('end') is not None else '—'
+            title = f'    {word + " " if word else ""}{ended}   req {task_text(row["task"])}   dur {row_timing(row)}'
             if row.get('kind') == 'image':
-                frame.add(priority, f'    {"Image" if row.get("status") == "image" else "Failed"} req '
-                                    f'{task_text(row["task"])} [{basis}]  {timing}  {image_details(row)}')
+                frame.add(priority, f'{title}   {image_details(row)}', f'recent:{label}')
                 continue
-            counts = f'in {tok(row.get("input"))}  cache {tok(row.get("cached"))}'
+            share = percent(row.get('cached'), row.get('input'))
+            kind = row_prefill_kind(row)
+            counts = (f'prompt {tok(row.get("input"))}   reuse {"—" if share is None else f"{share:.1f}%"}'
+                      f' {PREFILL_KIND_STYLE[kind]}{kind}{RESET}')
             fresh, output = tok(row.get('new')), tok(row.get('output'))
-            if source == 'slots' and row.get('input') is None:
+            if row.get('source') == 'slots' and row.get('input') is None:
                 fresh = ('≥' + fresh) if row.get('new') else '—'
             if not row.get('output_exact'):
                 output = ('≥' + output) if row.get('output') else '—'
+
             def history_rate(kind):
                 value = row.get(kind + '_rate')
                 prefix = '~' if value is not None and not row.get(kind + '_exact') else ''
@@ -3267,61 +3463,49 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
                 if kind == 'prefill' and value is not None and (row.get('new') or 0) < TINY_PREFILL:
                     text = f'({text})'          # under one batch: start-up cost, not throughput
                 return text
-            rates_text = (f'fresh {fresh} @ {history_rate("prefill")}'
-                          f'  out {output} @ {history_rate("decode")} t/s')
+            # Column names as labels and values as in the table (rates in tok/s), so 80 columns hold the line.
+            rates_text = (f'fresh {fresh}   prefill {history_rate("prefill")}   output {output}'
+                          f'   decode {history_rate("decode")}')
             if row.get('engine_first_token_s') is not None:
-                rates_text += f'  engine 1st {duration(row["engine_first_token_s"])}'
+                rates_text += f'   TTFT {duration(row["engine_first_token_s"])}'
             if row.get('repeat_coverage') is not None:
-                rates_text += f'  repeat {row["repeat_coverage"]:.1%}'
-            if len(title+counts+rates_text)+4 <= width:
-                frame.add(priority, f'{title}  {counts}  {rates_text}')
+                rates_text += f'   repeat {row["repeat_coverage"]:.1%}'
+            if visible(f'{title}   {counts}   {rates_text}') <= width:
+                frame.add(priority, f'{title}   {counts}   {rates_text}', f'recent:{label}')
             else:
-                frame.add(priority, f'{title}  {counts}')
-                frame.add(priority, '        '+rates_text)
+                frame.add(priority, f'{title}   {counts}', f'recent:{label}')
+                frame.add(priority, '        '+rates_text, f'recent:{label}')
 
-    def slot_rows(slot, pool, detail=True):
-            observed = slot.get('observed', slot.get('running'))
-            phase = slot.get('activity') or slot.get('phase') or 'unknown'
-            if observed is None and phase not in ('offline', 'no data'):
-                phase = 'unknown'
-            assigned = phase == 'assigned'
-            used, n_ctx = slot.get('occupancy'), slot.get('n_ctx')
-            if pool is None and n_ctx:
-                share = None if used is None else used/n_ctx
-                colour = level(None if share is None else 100*share, 75, 90)
-                fill = f'{bar(share, 12, colour)} ' if width >= 100 and share is not None else ''
-                context = f'context {fill}{tok(used)} / {tok(n_ctx)}'
-                if share is not None:
-                    context += f' {colour}{100*share:.1f}%{RESET}'
-            else:
-                context = f'context {tok(used)} tokens'
-            line = f'    #{slot["id"]}  {phase:<9}  {context}'
-            if observed:
-                task = slot.get('task')
-                age_progress = slot.get('unchanged')
-                if age_progress is not None and (assigned or age_progress >= 3):
-                    line += f'   no observed token progress {duration(age_progress)}'
-                line += f'   request {tok(task)}' if task is not None else ''
-            frame.add(4, line)
-            if not detail:
-                return
-            # The detail row stays in every phase so that slots do not change height; idle values read as —. Of a slot
-            # without data (offline, no data) it is the first row a too short window gives up.
-            frame.add(4, f'        prompt {tok(slot.get("input"))}   prefix {tok(slot.get("cached"))}'
-                         f'   fresh {tok(slot.get("processed"))}   ~prefill {rate_text(slot.get("prefill_rate"))}'
-                         f'   ~decode {rate_text(slot.get("decode_rate"))} tok/s',
-                      'slot-detail:empty' if phase in ('offline', 'no data') else None)
+    def slot_row(slot, pool, fill):
+        """One row per slot in fixed columns; the table header above names them. An idle slot keeps its row."""
+        observed = slot.get('observed', slot.get('running'))
+        phase = slot.get('activity') or slot.get('phase') or 'unknown'
+        if observed is None and phase not in ('offline', 'no data'):
+            phase = 'unknown'
+        used, n_ctx = slot.get('occupancy'), slot.get('n_ctx')
+        share = used/n_ctx if pool is None and n_ctx and used is not None else None
+        colour = level(None if share is None else 100*share, 75, 90)
+        context = f'{bar(share, 10, colour)} ' if fill else ''
+        percent_text = (f'{GREY if share == 0 else colour}{100*share:.1f}%{RESET}' if share is not None
+                        else ('' if pool is not None else '—'))
+        task = task_text(slot.get('task')) if observed and slot.get('task') is not None else '—'
+        line = (f'    {"#" + str(slot["id"]):<5} {phase:<9}{context}{tok(used):>9}'
+                f'{" " * max(0, 7 - visible(percent_text))}{percent_text}{tok(slot.get("cached")):>9}'
+                f'{tok(slot.get("processed")):>9}{task:>9}')
+        age_progress = slot.get('unchanged')
+        if observed and age_progress is not None and age_progress >= 3:     # before that the phase says enough
+            line += f'   no observed token progress {duration(age_progress)}'
+        frame.add(4, line)
 
-    title = f'{BOLD}InferDeck{RESET}  Infrastructure   {clock(snap["now"] + snap["wall_offset"])}'
-    if ui.get('paused'):
-        title += f'   {YELLOW}PAUSED{RESET}'
-    frame.add(0, title)
+    title = f'{BOLD}InferDeck{RESET} {GREY}{VERSION}{RESET}  Infrastructure'
+    right = (f'{YELLOW}PAUSED{RESET}   ' if ui.get('paused') else '') + clock(snap['now'] + snap['wall_offset'])
+    frame.add(0, title + ' ' * max(3, width - visible(title) - visible(right)) + right)   # the clock closes the row
     for host in snap['hosts']:
         age = host['age']
         status = host['state']
         if age is not None and age > STALE_SECONDS:      # only old readings are worth a note
-            status = ' · '.join(filter(None, (status, f'stale {duration(age)} ago')))
-        title = '  /  '.join(filter(None, (host['name'], host['platform'])))
+            status = ', '.join(filter(None, (status, f'stale {duration(age)} ago')))
+        title = host['name'] + (f'  {RESET}{GREY}{host["platform"]}' if host['platform'] else '')
         frame.add(1, rule(title, width, CYAN, status))
         hw = host['hardware']
         if width >= 80 and height >= 24:
@@ -3331,57 +3515,25 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
                 frame.add(3, row, ('host-led', host['name'], index // 3))
         trend = host.get('trend') or {}
         if host['platform']:
-            cpu_temp = hw.get('cpu_thermal', {}).get('temp')
-            thermal_text = f'  {cpu_temp:.0f}°C' if cpu_temp is not None else ''
-            available = hw.get('ram_available')
-            ram = (f'RAM available {reserve_colour(available)}{gib(available)}{RESET}'
-                   f' / {gib(hw.get("ram_total"))} GiB')
-            low = trend.get('ram_low')
-            if low is not None and width >= 80:
-                ram += f'  {GREY}min{RESET} {reserve_colour(low[0])}{gib(low[0])}{RESET}'
-            frame.add(3, f'  CPU {reading(hw.get("cpu"), "%")}{thermal_text}   {ram}')
-        spark_width = 24 if width >= 140 else 16 if width >= 110 else 10
-        if host['platform'] and width >= 80:            # always present, so the host block keeps its height
-            util = trend.get('util') or []
-            parts = [f'GPU {spark(util, spark_width, CYAN, 100)} {reading(util[-1] if util else None, "%"):>4}']
-            for key, colour in (('decode', GREEN), ('prefill', YELLOW)):
-                values = trend.get(key) or []
-                parts.append(f'{key} {spark(values, spark_width, colour)}'
-                             f' {rate_text(values[-1] if values else None):>6} tok/s')
-            frame.add(3.5, f'  {GREY}last {spark_width} s{RESET}  ' + '   '.join(parts))
-        for gpu in hw.get('gpus', []):
-            device = gpu.get('name') or ('AMDGPU ' + gpu['device'] if 'device' in gpu else 'GPU')
-            gpu_line = (f'  {device}   {reading(gpu.get("util"), "%")}   '
-                        f'{reading(gpu.get("temp", gpu.get("temperature")), "°C")}')
-            watts = gpu['watts'] if gpu.get('watts') is not None else gpu.get('power')    # Linux probe / NVML
-            if watts is not None:
-                power_label = 'SoC' if host.get('unified_memory') else 'power'
-                gpu_line += f'   {power_label} {reading(watts, " W", 1)}'
-            vram = f'VRAM {gib(gpu.get("vram_used"))} / {gib(gpu.get("vram_total"))} GiB'
-            if 'gtt_total' not in gpu:
-                frame.add(3, gpu_line + '   ' + vram + memory_bar(gpu.get('vram_used'), gpu.get('vram_total')))
-                continue
-            frame.add(3, gpu_line)
-            used = gpu.get('gtt_used')
-            gtt = f'{used/MIB:.1f} MiB' if used is not None and used < GIB/10 else gib(used) + ' GiB'
-            gtt_line = f'GTT {gtt} / {gib(gpu["gtt_total"])} GiB' + memory_bar(used, gpu['gtt_total'])
-            if host.get('unified_memory'):
-                frame.add(3, f'  {gtt_line}   {GREY}{vram}{RESET}')
-            else:
-                frame.add(3, '  ' + vram + memory_bar(gpu.get('vram_used'), gpu.get('vram_total')) + '   ' + gtt_line)
+            host_grid(frame, host, trend, width, snap['wall_offset'])
         process_rows = host.get('process_rows')
         for index, process in enumerate(process_rows or []):
             more = host.get('process_more') if index == len(process_rows)-1 else 0
             more_text = f'   {GREY}+{more} more{RESET}' if more else ''
+            label = f'  {"PID" if index == 0 else "":<{GRID_LABEL}}'
             if process is None:
-                frame.add(3, f'  GPU process  {GREY}—{RESET}{more_text}')
+                # An empty place: the PID row says no process (—), a further row stays reserved but blank.
+                frame.add(3, f'{label}{"—" if index == 0 else "":>{GRID_NOW}}{more_text}')
                 continue
             name = ''.join(c for c in process['name'] if c.isprintable())
             file = ''.join(c for c in (process.get('model_arg') or '') if c.isprintable())
-            suffix = f'   model arg {file}' if file else ''
-            ports = ''.join(f'  :{port}' for port in process.get('ports') or [] if isinstance(port, int))
-            frame.add(3, f'  GPU process  {BOLD}{name}{RESET}  PID {process["pid"]}  {process["activity"]}{ports}'
-                         f'{suffix}{more_text}')
+            # The model file the GPU process loaded says what runs; the process name only when it names no file.
+            what = file or f'{GREY}{name}{RESET}'
+            if host.get('process_stale'):
+                # The host sends no process list right now: the row keeps its place, greyed, and says it is old.
+                frame.add(3, f'{label}{GREY}{process["pid"]:>{GRID_NOW}}  {file or name}  stale{RESET}{more_text}')
+                continue
+            frame.add(3, f'{label}{process["pid"]:>{GRID_NOW}}  {what}{more_text}')
         if host.get('discovery_available') is False:
             frame.add(3, f'  {YELLOW}Listener discovery unavailable{RESET}')
         # Profiles at rest, a group without a chosen profile and test servers that ended are not shown.
@@ -3390,20 +3542,52 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         if not listed:
             frame.add(3, '  No inference endpoint observed')
             if host.get('candidates'):
-                frame.add(6, '    ' + ', '.join(host['candidates']))
+                # These addresses are asked directly; a server on any other port is found by its process.
+                found = (f'   {GREY}other ports: found by their process{RESET}'
+                         if host.get('discover') and width >= 100 else '')
+                frame.add(6, '    ' + ', '.join(host['candidates']) + found)
         for ep in listed:
             if ep.get('no_profile'):
                 # No profile runs and a start failed: the one case in which the group's state is worth a line.
                 frame.add(2, f'  {BOLD}{ep["group"].capitalize()}{RESET}  {RED}no profile running{RESET}   '
-                             + ' · '.join(ep.get('alternatives') or ()))
+                             + ', '.join(ep.get('alternatives') or ()))
                 continue
-            engine = f'{ep.get("engine") or ep["adapter"]} :{ep["port"]}' if ep.get('group') else ep.get('engine') or ep['adapter']
-            label = f'{ep["name"]} · {ep["profile"]} ({engine})' if ep.get('profile') else f'{ep["name"]} ({engine})'
-            endpoint(label, ep['state'], ', '.join(ep['models'] or []),
+            engine = ep.get('engine') or ep['adapter']
+            engine = ENGINE_NAMES.get(engine, engine)
+            # The title names engine and port; an embedding server says so instead. The configured name stays the
+            # block's key. A switch between profiles shows as `switching to …`.
+            shown = BOLD + (f'Embeddings   {engine}' if ep.get('embedding') else
+                            f'{engine} :{ep["port"]}' if ep.get('port') else engine) + RESET
+            # The names a server answers to are left out where a process row shows the model file it loaded.
+            loaded = any(p and ep.get('port') in (p.get('ports') or []) and p.get('model_arg')
+                         for p in host.get('process_rows') or [])
+            served = '' if loaded and not ep.get('embedding') else ', '.join(ep['models'] or [])
+            endpoint(ep['name'], ep['state'], served,
                      ep['slots'], ep['rates'], ep['history'], ep['kv_pool'], ep['age'], ep.get('model_file'),
                      ep.get('image', False), ep.get('strata', False), ep.get('outside'), ep.get('embedding', False),
-                     ep.get('alternatives') or (), ep.get('switching'))
+                     ep.get('alternatives') or (), ep.get('switching'), ep.get('client'),
+                     ep.get('boundaries') or (), shown)
     return frame, len(blocks)
+
+
+def client_text(client, stale_after):
+    """Whether this computer reaches the endpoint at the address its clients use. It names what was observed
+    (refused, no answer, an HTTP status), not a cause: a tunnel, a proxy or a port can be behind any of them."""
+    where = f'{client["origin"]} → {client["target"]}   '
+    if client.get('ok') is None and not client.get('text'):
+        return f'{GREY}{where}checking{RESET}'
+    if client['ok']:
+        result = f'{GREEN}HTTP {client["code"]}{RESET}{GREY}   {client["ms"]} ms'
+        result += '   no key sent' if client['code'] in (401, 403) else ''
+        result += RESET
+    elif client.get('code') is not None:
+        result = f'{YELLOW}HTTP {client["code"]}{RESET}'
+    else:
+        result = f'{RED}{client["text"]}{RESET}'
+    age = client.get('age')
+    if age is not None and age > stale_after:
+        result += f'{GREY}   checked {duration(age)} ago{RESET}'
+    return GREY + where + RESET + result
 
 
 def render(snap, width, height, ui=None):

@@ -16,7 +16,7 @@ be pleasant to watch.
 
 In practice:
 
-- A row that exists keeps its place. Missing values read as `—`, an idle slot keeps its detail row
+- A row that exists keeps its place. Missing values read as `—`, an idle slot keeps its row
   and an unlit LED field, a not yet filled history keeps its height.
 - Rows do not expire on a timer. A finished request stays until a newer one replaces it; a transient
   read error keeps the last state instead of collapsing a block.

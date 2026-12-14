@@ -1,5 +1,6 @@
 import collections
 import json
+import re
 import http.server
 from pathlib import Path
 import subprocess
@@ -13,6 +14,17 @@ from unittest.mock import patch
 import host_probe
 import inferdeck as deck
 import infrastructure as infra
+
+
+def done_row(line):
+    """A finished request's row in a recent table: a normal end leaves the status column empty."""
+    return re.match(r'^ {11}\d\d:\d\d:\d\d ', line) is not None
+
+
+def led_fields(lines):
+    """LED fields whose caption names no port (one endpoint with LEDs on the host). Captions sit on the LED rows,
+    the only rows with the upper half block; the slot table's #N rows have none."""
+    return sum(len(re.findall(r'(?<!\d )#\d', line)) for line in lines if '▀' in line)
 
 
 class InfrastructureTests(unittest.TestCase):
@@ -65,7 +77,7 @@ class InfrastructureTests(unittest.TestCase):
             with patch.object(host_probe.os, 'readlink', return_value='/dev/dri/renderD128'):
                 rows, previous = host_probe.drm_processes({}, proc)
                 self.assertEqual(rows, [dict(name='arbitrary-runner', pid=42,
-                                             activity='device open', model_arg='m.gguf')])
+                                             activity='device open', model_arg='data/m.gguf')])
                 self.assertEqual(host_probe.drm_processes(previous, proc)[0][0]['activity'], 'no counter advance')
                 counter(12)
                 self.assertEqual(host_probe.drm_processes(previous, proc)[0][0]['activity'], 'active')
@@ -106,7 +118,8 @@ class InfrastructureTests(unittest.TestCase):
         rows = deck.host_led_rows(host, 120, False)
         self.assertEqual(len(rows), 3)
         self.assertIn('DECODE', rows[0])
-        self.assertIn(':9001 slot 1', rows[2])
+        self.assertIn(' #1', rows[2])
+        self.assertNotIn(':9001', rows[2])                          # one endpoint: no port in the caption
         self.assertIn('GPU', rows[0])
         self.assertNotIn('CPU', rows[0])
         for width in (80, 120, 160):
@@ -139,12 +152,16 @@ class InfrastructureTests(unittest.TestCase):
         def leds(width, height):
             text = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(2), width, height, {'infrastructure': True})))
             remote = text.split(self.host.config['name'], 1)[1]
-            return [s for s in (':18194 slot 0', ':18194 slot 3', ':18210 slot 1') if s in remote], '°C' in remote
-        self.assertEqual(leds(160, 70), ([':18194 slot 0', ':18194 slot 3', ':18210 slot 1'], True))
-        shown, temperatures = leds(123, 43)     # 44 rows still hold all three: the histories shrink first
+            return [s for s in (':18194 #0', ':18194 #3', ':18210 #1') if s in remote], '°C' in remote
+        self.assertEqual(leds(160, 70), ([':18194 #0', ':18194 #3', ':18210 #1'], True))
+        # Shrink the window until the first LED row goes: it is the last wrapped one, the first row stays.
+        for height in range(60, 20, -1):
+            shown, temperatures = leds(123, height)
+            if ':18210 #1' not in shown:
+                break
         self.assertTrue(temperatures)
-        self.assertIn(':18194 slot 0', shown)                # the first LED row stays
-        self.assertNotIn(':18210 slot 1', shown)             # the last wrapped row goes first
+        self.assertIn(':18194 #0', shown)                # the first LED row stays
+        self.assertNotIn(':18210 #1', shown)             # the last wrapped row goes first
 
     def test_host_leds_wrap_all_slots_into_a_fixed_grid(self):
         slots = [dict(id=i, observed=i < 2, activity='prefill' if i < 2 else 'idle', prefill_rate=(1353, 87)[i]
@@ -155,15 +172,15 @@ class InfrastructureTests(unittest.TestCase):
             return [deck.ANSI.sub('', row) for row in deck.host_led_rows(host, width, ghost)]
         narrow, wide = screen(123), screen(200)
         self.assertEqual((len(narrow), len(wide)), (6, 3))              # every slot shown, idle ones too
-        self.assertEqual([row for row in narrow if 'slot' in row][1].count('slot'), 2)
+        self.assertEqual([row for row in narrow if '#' in row][1].count('#'), 2)
         self.assertTrue(narrow[0].rstrip().endswith('CPU') and 'CPU' not in narrow[3])
         # Columns line up across rows, and a slot keeps its place whatever the slots are doing.
-        self.assertEqual(narrow[2].index('slot 0'), narrow[5].index('slot 2'))
-        self.assertEqual(narrow[2].index('slot 1'), narrow[5].index('slot 3'))
+        self.assertEqual(narrow[2].index('#0'), narrow[5].index('#2'))
+        self.assertEqual(narrow[2].index('#1'), narrow[5].index('#3'))
         for slot in slots:
             slot.update(observed=True, activity='decode', decode_rate=42)
-        self.assertEqual([row.index('slot') for row in screen(123) if 'slot' in row],
-                         [row.index('slot') for row in narrow if 'slot' in row])
+        self.assertEqual([row.index('#') for row in screen(123) if '#' in row],
+                         [row.index('#') for row in narrow if '#' in row])
 
     def test_led_ports_choose_and_order_the_led_endpoints(self):
         def slots(n):
@@ -173,7 +190,7 @@ class InfrastructureTests(unittest.TestCase):
                                dict(name='gufo', port=18196, slots=slots(2))])
         text = '\n'.join(deck.ANSI.sub('', row) for row in deck.host_led_rows(host, 200, True))
         self.assertNotIn(':18210', text)
-        self.assertLess(text.index(':18196 slot 1'), text.index(':18194 slot 0'))
+        self.assertLess(text.index(':18196 #1'), text.index(':18194 #0'))
         host.pop('led_ports')
         self.assertIn(':18210', '\n'.join(deck.ANSI.sub('', row) for row in deck.host_led_rows(host, 200, True)))
         with tempfile.TemporaryDirectory() as folder:
@@ -227,18 +244,28 @@ class InfrastructureTests(unittest.TestCase):
             dict(slot=2, task=3, end=8, source='slots', status='done', new=4, output=35),
         ]
         snap = self.monitor.snapshot(11)
-        rows = {line.split()[3]: line.split() for line in
-                deck.ANSI.sub('', '\n'.join(deck.render(snap, 150, 35))).splitlines()
-                if line.startswith('    ') and len(line.split()) > 3 and line.split()[0] in ('limit', 'done')}
+        text = deck.ANSI.sub('', '\n'.join(deck.render(snap, 150, 35)))
+        rows = {}
+        for line in text.splitlines():
+            parts = line.split()
+            if line.startswith('    ') and len(parts) > 3 and parts[0] == 'limit':
+                rows[parts[2]] = parts
+            elif line.startswith('    ') and len(parts) > 3 and deck.re.fullmatch(r'\d\d:\d\d:\d\d', parts[0]):
+                rows[parts[1]] = parts                                   # a normal end leaves the first column empty
         self.assertEqual(rows['1'][0], 'limit')
         self.assertIn("6'144", rows['1'])
-        self.assertIn('engine', rows['1'])
-        self.assertIn('poll', rows['2'])
-        self.assertEqual((rows['2'][-3], rows['2'][-1]), ('—', '—'))   # output and decode unknown
+        self.assertEqual(rows['1'][-2:], ['4.7', 's'])                  # TTFT as the engine reports it
+        self.assertIn('TTFT   metrics, poll', text)                   # the sources, once in the header
+        self.assertEqual(rows['2'][-3:], ['—', '—', '—'])              # output, decode and TTFT unknown
         self.assertIn('≥35', rows['3'])
         narrow = deck.ANSI.sub('', '\n'.join(deck.render(snap, 90, 35)))     # two-line form below the table width
-        for expected in ('Token limit', "out 6'144", 'engine 1st', 'fresh —', 'out —', 'out ≥35'):
+        for expected in ('limit ', "output 6'144", 'TTFT', 'fresh —', 'output —', 'output ≥35',
+                         'recent requests   metrics, poll'):          # the table's words, the sources once
             self.assertIn(expected, narrow)
+        for old in ('Token limit', 'Done ', ' @ ', 't/s', '[metrics]', 'duration'):
+            self.assertNotIn(old, narrow)
+        at80 = deck.ANSI.sub('', '\n'.join(deck.render(snap, 80, 35))).splitlines()
+        self.assertTrue(any(line.rstrip().endswith('TTFT 4.7 s') for line in at80))   # 80 columns hold the line
 
     def test_overview_shows_ten_recent_completions_and_highlights_model(self):
         self.host.ingest('Inference', self.sample, 100)
@@ -247,15 +274,19 @@ class InfrastructureTests(unittest.TestCase):
             for i in range(-3, 8)
         ]
         frame = '\n'.join(deck.render(self.monitor.snapshot(100), 145, 48))
-        self.assertIn(deck.GOLD + 'example' + deck.RESET, frame)
+        self.assertIn('example', frame)
+        self.assertNotIn(deck.GOLD + 'example', frame)                 # served names are not highlighted
         plain = deck.ANSI.sub('', frame)
         endpoint = next(line for line in plain.splitlines() if 'example' in line)
         self.assertNotIn(' ago', endpoint)
-        self.assertEqual([int(line.split()[3]) for line in plain.splitlines()
-                          if line.startswith('    done ')], list(range(7, -3, -1)))           # newest first, ten rows
-        self.assertEqual(sum(line.lstrip().startswith('recent ') for line in plain.splitlines()), 1)
+        self.assertEqual([int(line.split()[1]) for line in plain.splitlines()
+                          if done_row(line)], list(range(7, -3, -1)))                          # newest first, ten rows
+        self.assertEqual(sum(line.lstrip().startswith('result ') for line in plain.splitlines()), 1)
+        header = next(line for line in plain.splitlines() if line.lstrip().startswith('result '))
+        self.assertEqual(header.split()[:12], ['result', 'ended', 'req', 'dur', 'prompt', 'reuse', 'fresh',
+                                               'prefill', 'output', 'decode', 'TTFT', 'metrics'])
         later = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(400), 145, 48)))
-        self.assertEqual(sum(line.startswith('    done ') for line in later.splitlines()), 10)  # rows do not expire
+        self.assertEqual(sum(done_row(line) for line in later.splitlines()), 10)  # rows do not expire
 
     def test_failed_slot_read_keeps_slots_and_history(self):
         busy = dict(self.sample, slots=[{'id': 0, 'id_task': 9, 'is_processing': True, 'n_ctx': 4096,
@@ -301,13 +332,15 @@ class InfrastructureTests(unittest.TestCase):
         snap = dict(now=32.0, wall_offset=0.0, hosts=[dict(host, platform='Linux', state='connected', age=0)])
         text = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(snap, 120, 20, {})))
         self.assertIn('+1 more', text)
-        self.assertEqual(text.count('GPU process'), infra.PROCESS_ROWS)
+        first = next(i for i, l in enumerate(text.splitlines()) if l.startswith('  PID '))
+        self.assertIn('+1 more', text.splitlines()[first + infra.PROCESS_ROWS - 1])   # the rows keep their number
         host = sample([dict(a, pid=5)], 40)                            # both ended, a new one with its port
         snap = dict(now=40.0, wall_offset=0.0, hosts=[dict(host, platform='Linux', state='connected', age=0)])
-        lines = [l for l in deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(snap, 120, 20, {}))).splitlines()
-                 if 'GPU process' in l]
-        self.assertEqual([l.split() for l in lines],
-                         [['GPU', 'process', 'llama-server', 'PID', '5', 'active', ':18196'], ['GPU', 'process', '—']])
+        plain = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(snap, 120, 20, {}))).splitlines()
+        first = next(i for i, l in enumerate(plain) if l.startswith('  PID '))
+        lines = plain[first:first + infra.PROCESS_ROWS]
+        self.assertEqual([l.split() for l in lines], [['PID', '5', 'llama-server'], []])   # no model file: the name
+        self.assertFalse(plain[first + infra.PROCESS_ROWS].strip() == '')     # the blank place is kept, not dropped
         self.assertNotIn('ended', '\n'.join(lines))
 
     def test_gpu_process_gets_only_the_endpoint_ports_of_its_own_pid(self):
@@ -327,7 +360,7 @@ class InfrastructureTests(unittest.TestCase):
         self.host.ingest('Inference', dict(model_status=None, health_status=None, slots_status=None,
                                            metrics_status=None, models=None), 30)
         after = lines(31)
-        rows = lambda text: [i for i, line in enumerate(text) if line.lstrip().startswith(('#0 ', '#1 ', 'Slots ', 'recent '))]
+        rows = lambda text: [i for i, line in enumerate(text) if line.lstrip().startswith(('#0 ', '#1 ', 'slot ', 'result '))]
         self.assertEqual(rows(before), rows(after))
         self.assertIn('offline', '\n'.join(after))
         self.assertEqual(sum('OFFLINE' in line for line in after), 1)    # one LED caption row, both fields in it
@@ -337,8 +370,8 @@ class InfrastructureTests(unittest.TestCase):
         def block(recent):
             self.ep.recent = recent
             lines = [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(10), 140, 60)]
-            head = next(i for i, line in enumerate(lines) if line.lstrip().startswith('recent '))
-            slots = next(i for i, line in enumerate(lines) if line.lstrip().startswith('Slots '))
+            head = next(i for i, line in enumerate(lines) if line.lstrip().startswith('result '))
+            slots = next(i for i, line in enumerate(lines) if line.lstrip().startswith('slot '))
             return head, slots
         empty = block([])
         one = block([dict(slot=0, task=1, end=9, source='metrics', status='done')])
@@ -351,7 +384,7 @@ class InfrastructureTests(unittest.TestCase):
         def rows(height):
             lines = [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(100), 140, height)]
             self.assertEqual(len(lines), height)
-            return sum(line.startswith('    done ') for line in lines)
+            return sum(done_row(line) for line in lines)
         self.assertEqual([rows(40), rows(70)], [deck.RECENT_ROWS] * 2)
 
     def test_short_window_shrinks_histories_to_three_rows_before_dropping_leds(self):
@@ -367,7 +400,7 @@ class InfrastructureTests(unittest.TestCase):
         self.ep.recent = [dict(slot=0, task=i, end=-50+i, source='metrics', status='done') for i in range(1, 31)]
         def screen(height):
             lines = [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(2), 123, height)]
-            return sum(line.startswith('    done ') for line in lines), sum('▀' in line for line in lines)
+            return sum(done_row(line) for line in lines), sum('▀' in line for line in lines)
         full_leds = screen(120)[1]
         seen = [screen(height) for height in range(120, 30, -1)]
         self.assertIn((deck.RECENT_ROWS_MIN, full_leds), seen)                # three rows, every LED still there
@@ -390,15 +423,11 @@ class InfrastructureTests(unittest.TestCase):
             lines = [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(101), 123, height)]
             remote = lines[next(i for i, line in enumerate(lines) if 'GPUBOX' in line):]
             offline = [i for i, line in enumerate(remote) if line.startswith('    #') and 'offline' in line]
-            details = sum(remote[i + 1].startswith('        prompt') for i in offline)
-            return len(offline), details, sum('▀' in line for line in lines)
-        slots, details, full_leds = screen(120)
-        self.assertEqual((slots, details), (8, 8))
+            return len(offline), sum('▀' in line for line in lines)
+        slots, full_leds = screen(120)
+        self.assertEqual(slots, 8)                                # one row per slot, no detail rows
         seen = [screen(height) for height in range(120, 40, -1)]
-        self.assertIn((8, 0, full_leds), seen)                    # all LEDs and every offline slot row, no empty detail
-        for slots, details, leds in seen:
-            if leds < full_leds:
-                self.assertEqual(details, 0)                      # an LED goes only after the empty details
+        self.assertIn((8, full_leds), seen)                       # a shorter window keeps every LED and slot row
 
     def test_plain_start_opens_saved_overview(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(deck, '__file__', str(Path(tmp, 'inferdeck.py'))):
@@ -467,7 +496,7 @@ class InfrastructureTests(unittest.TestCase):
         frame = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(8), 150, 60, {'infrastructure': True})))
         line = next(l for l in frame.splitlines() if l.lstrip().startswith('length '))
         self.assertIn('5f5ece', line)                         # Strata's own request id, not a number
-        self.assertIn('strata', line)
+        self.assertIn('TTFT   strata', frame)                 # the source, once in the table header
 
     def test_process_replacement_rechecks_adapter_and_readiness(self):
         monitor = deck.Monitor(deck.parse_options([]))
@@ -584,10 +613,10 @@ class InfrastructureTests(unittest.TestCase):
         view = self.ep.view(100, True)
         self.assertTrue(view['image'])
         self.assertEqual([(r['task'], r['status']) for r in view['history']], [(135, 'failed'), (75, 'image')])
-        header, rows = deck.recent_table_rows(view['history'], 160, wall_offset=time.time() - 100)
+        header, rows, _ = deck.recent_table_rows(view['history'], 160, wall_offset=time.time() - 100)
         text = deck.ANSI.sub('', '\n'.join(rows))
         self.assertIn('error invalid_request', text)
-        self.assertIn('1024x1024 · 8 steps · encode', text)
+        self.assertIn('1024x1024   8 steps   encode', text)
         self.assertIn('denoise 20', text)
         self.assertIn('  21 s', text)
         self.assertIn('2 ms', text)                                               # the refused request
@@ -612,7 +641,7 @@ class InfrastructureTests(unittest.TestCase):
         busy, view = screen(5)
         self.assertEqual([s['observed'] for s in view['slots']], [False, False])       # the slots are idle
         self.assertEqual((view['outside']['phase'], view['outside']['rate']), ('decode', 53.1))
-        self.assertIn("    outside slots  generating · thinking   in 25'456   out 6'580 / 16'384   decode 53.1 tok/s", busy)
+        self.assertIn("    outside slots  generating, thinking   prompt 25'456   output 6'580 / 16'384   decode 53.1 tok/s", busy)
         self.assertEqual(infra.slot_rates(dict(endpoints=[view]))[0], 53.1)
         live.update(state='reading', phase=None, prompt_read=12000, prompt_total=25456, generated=None, tok_s=None)
         reading, view = screen(6)
@@ -684,7 +713,7 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual(self.ep.view(2, True)['engine'], 'gufo')
         snap = self.monitor.snapshot(2)
         text = deck.ANSI.sub('', '\n'.join(deck.render(snap, 120, 60, {'infrastructure': True})))
-        self.assertIn('Inference (gufo)', text)
+        self.assertIn('Gufo :18194   ready', text)          # the engine that owns the port names the block
 
     def test_gufo_journal_rows_replace_poll_estimates(self):
         # Lines as `podman logs -t gufo-coder` printed them on GPUBOX on 2026-12-05 (fields shortened).
@@ -722,10 +751,10 @@ class InfrastructureTests(unittest.TestCase):
         self.assertAlmostEqual(history[0]['end'] - history[1]['end'], 11.879, places=2)
         self.host.ingest('Inference', dict(self.sample, engine='gufo', journal=[]), 104)
         self.assertEqual(len(self.ep.view(104, True)['history']), 2)              # rows stay until replaced
-        header, rows = deck.recent_table_rows(history, 140, wall_offset=time.time() - 104)
+        header, rows, source = deck.recent_table_rows(history, 140, wall_offset=time.time() - 104)
         text = deck.ANSI.sub('', '\n'.join(rows))
         self.assertIn('cancel', text)
-        self.assertIn('journal', text)
+        self.assertEqual(source, 'journal')                               # named once, in the header
         self.assertIn('62.3', text)
 
     def test_replay_recorded_llama_counters(self):
@@ -747,6 +776,10 @@ class InfrastructureTests(unittest.TestCase):
         slot = dict(id=1, id_task=2996, is_processing=True, n_ctx=720896, n_prompt_tokens=131072,
                     n_prompt_tokens_processed=0, next_token=[{'n_decoded': 0}])
         sample = dict(self.sample, slots=[slot], kv_pool=720896)
+        self.host.ingest('Inference', sample, 0)
+        text = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(0), 120, 30)))
+        self.assertIn('assigned', text)
+        self.assertNotIn('no observed token progress', text)             # at 0 s the phase says enough
         for t in (0, 3, 6, 9, 12, 15):
             self.host.ingest('Inference', sample, t)
         s = self.ep.view(15, True)['slots'][0]
@@ -811,8 +844,8 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual((row['status'], row['input'], row['cached'], row['new'], row['output']), ('embed', 6, 0, 6, 0))
         self.assertAlmostEqual(row['server_elapsed'], 0.480605, places=5)
         text = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(10), 160, 60)))
-        line = next(l for l in text.splitlines() if l.strip().startswith('embed'))
-        self.assertIn('481 ms', line)
+        line = next(l for l in text.splitlines() if '0/1 busy' in l)          # one fixed line for an embedder
+        self.assertIn('481 ms   6 tokens', line)
         # Without the --embedding flag the same lines stay an ordinary request without invented counts.
         self.host.ingest('Inference', dict(self.sample, log_id='journal:2', log_lines=lines, embedding=False), 20)
         row = next(r for r in self.ep.source.history if r['task'] == 23270)
@@ -860,13 +893,15 @@ class InfrastructureTests(unittest.TestCase):
                                new=4000, output=60, output_exact=True, prefill_rate=850.0, prefill_exact=True)]
         frame = '\n'.join(deck.render(self.monitor.snapshot(3), 130, 45))
         plain = deck.ANSI.sub('', frame)
-        self.assertIn("8'192 / 32'768 25.0%", plain)
+        self.assertIn("context / 32'768", plain)                    # the slot limit once, in the table header
+        self.assertRegex(plain, r"#0 +decode +\S+ +8'192 +25\.0%")
         self.assertIn(deck.YELLOW + '3.5', frame)                    # below the 4 GiB reserve
         self.assertIn('min 3.5', plain)
-        self.assertIn('AMD Radeon 8060S Graphics', plain)
-        trend = next(line for line in plain.splitlines() if line.lstrip().startswith('last '))
-        self.assertIn('GPU', trend)
-        rows = {line.split()[3]: line for line in plain.splitlines() if line.startswith('    done ')}
+        self.assertIn('Radeon 8060S', plain)
+        self.assertNotIn('AMD Radeon', plain)                         # the identifying part of the name
+        header = next(i for i, line in enumerate(plain.splitlines()) if line.split()[:3] == ['now', 'last', '16'])
+        self.assertTrue(plain.splitlines()[header + 1].lstrip().startswith('GPU '))   # the graphs below their header
+        rows = {line.split()[1]: line for line in plain.splitlines() if done_row(line)}
         self.assertIn('(314.8)', rows['5'])
         self.assertIn('850.0', rows['4'])
         self.assertNotIn('(850.0)', rows['4'])
@@ -883,8 +918,171 @@ class InfrastructureTests(unittest.TestCase):
             lines = deck.infrastructure_frame(snap, width, 20, {})
             self.assertEqual([deck.visible(line) for line in lines], [width] * 20)
         frame = '\n'.join(deck.infrastructure_frame(snap, 120, 20, {}))
-        self.assertIn('power 47.8 W', deck.ANSI.sub('', frame))
+        self.assertIn('47.8 W   test', deck.ANSI.sub('', frame))       # watts and the identifying name, no filler
         self.assertIn(deck.RED + '1.0', frame)                       # below the 2 GiB alarm level
+
+    def test_storage_sampler_rates_stalls_and_slow_readings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, sysfs = Path(tmp, 'proc'), Path(tmp, 'sys')
+            (sysfs / 'block' / 'nvme0n1' / 'device').mkdir(parents=True)
+            (sysfs / 'block' / 'loop0').mkdir()                          # no device link: not a physical disk
+            group = sysfs / 'fs' / 'cgroup' / 'user.slice' / 'libpod-1.scope' / 'container'
+            group.mkdir(parents=True)
+            (proc / 'pressure').mkdir(parents=True)
+            (proc / '4242').mkdir()
+            (proc / '4242' / 'cgroup').write_text('0::/user.slice/libpod-1.scope/container\n')
+            chip = sysfs / 'class' / 'hwmon' / 'hwmon2'
+            chip.mkdir(parents=True)
+            (chip / 'name').write_text('nvme\n')
+            (chip / 'temp1_input').write_text('55850\n')
+
+            def write(reads, rsec, rms, writes, wsec, wms, weighted, host, engine):
+                (proc / 'diskstats').write_text(
+                    f' 259 0 nvme0n1 {reads} 0 {rsec} {rms} {writes} 0 {wsec} {wms} 0 1 {weighted} 0 0 0 0\n'
+                    f' 259 1 nvme0n1p1 999 0 999 999 999 0 999 999 0 1 999 0 0 0 0\n'     # a partition: not summed
+                    f'   7 0 loop0 5000 0 5000 5000 0 0 0 0 0 1 5000 0 0 0 0\n'
+                    f' 252 0 dm-0 999 0 999 999 999 0 999 999 0 1 999 0 0 0 0\n')
+                (proc / 'pressure' / 'io').write_text(f'some avg10=0.00 avg60=0.00 avg300=0.00 total={host}\n'
+                                                      f'full avg10=0.00 avg60=0.00 avg300=0.00 total={host}\n')
+                (group / 'io.pressure').write_text(f'some avg10=0.00 avg60=0.00 avg300=0.00 total={engine}\n'
+                                                   f'full avg10=0.00 avg60=0.00 avg300=0.00 total={engine}\n')
+
+            fs = type('fs', (), dict(f_blocks=100, f_bfree=40, f_bavail=30, f_frsize=4096))
+            sampler = host_probe.StorageSampler(proc, sysfs, statvfs=lambda path: fs)
+            self.assertEqual(sampler.disks, ['nvme0n1'])
+            write(1000, 8000, 500, 100, 20000, 300, 4000, 10_000_000, 2_000_000)
+            first = sampler.sample(100.0, 4242, 'gufo')
+            self.assertNotIn('read_iops', first)                         # one reading gives no rate
+            self.assertEqual((first['temp'], first['engine'], first['devices']), (55.85, 'gufo', ['nvme0n1']))
+            self.assertAlmostEqual(first['fs_used'], 60 / 90)            # as df counts it: used / (used + available)
+            write(1100, 8400, 650, 110, 20800, 320, 6000, 10_400_000, 2_396_000)
+            second = sampler.sample(102.0, 4242, 'gufo')
+            self.assertEqual((second['read_iops'], second['write_iops']), (50.0, 5.0))
+            self.assertEqual((second['read_bps'], second['write_bps']), (400 * 512 / 2, 800 * 512 / 2))
+            self.assertEqual((second['read_ms'], second['write_ms']), (1.5, 2.0))
+            self.assertEqual(second['queue'], 1.0)                       # 2000 weighted ms in 2000 ms
+            self.assertAlmostEqual(second['host_stall'], 20.0)
+            self.assertAlmostEqual(second['engine_stall'], 19.8)
+            write(1100, 8400, 650, 110, 20800, 320, 6000, 10_400_000, 2_396_000)
+            idle = sampler.sample(103.0, 4242, 'gufo')
+            self.assertEqual((idle['read_iops'], idle['read_ms'], idle['engine_stall']), (0.0, None, 0.0))
+            write(10, 80, 5, 1, 8, 3, 60, 10_500_000, 2_400_000)        # counters went back: no rates
+            self.assertNotIn('read_iops', sampler.sample(104.0, 4242, 'gufo'))
+            write(20, 160, 10, 2, 16, 6, 120, 10_600_000, 2_500_000)
+            other = sampler.sample(105.0, 5151, 'gufo')                  # another process: no engine stall this tick
+            self.assertEqual((other['engine'], other.get('engine_stall')), (None, None))
+            self.assertAlmostEqual(other['host_stall'], 10.0)
+
+    def test_overview_grid_shares_one_time_axis_and_keeps_its_rows(self):
+        hw = dict(ram_total=60 * 2**30, ram_available=20 * 2**30, cpu=40.0,
+                  gpus=[dict(name='AMD Radeon 8060S Graphics', util=50, temp=61, watts=80.0,
+                             gtt_used=20 * 2**30, gtt_total=56 * 2**30, vram_used=2 * 2**30, vram_total=2 * 2**30)])
+        storage = dict(devices=['nvme0n1'], engine='gufo', interval=1.0, read_bps=82.4 * 2**20, write_bps=12.3 * 2**20,
+                       read_iops=17914.0, write_iops=842.0, read_ms=1.53, write_ms=0.92, queue=27.41,
+                       host_stall=18.1, engine_stall=19.82, temp=55.85, fs_used=0.59, fs_free=374 * 2**30)
+        for t in range(4):
+            self.host.ingest(None, hw, t)                              # the full hardware sample (every 3 s)
+            self.host.ingest('!second', dict(cpu=4.0, gpu_util=[86 + t],   # and the probe's one-second readings
+                                             storage=dict(storage, engine_stall=[0.5, 1.0, 4.2, 19.82][t])), t)
+            self.host.ingest('Inference', self.sample, t)
+            self.monitor.snapshot(t)
+        snap = self.monitor.snapshot(3)
+        host = next(h for h in snap['hosts'] if h['name'] == 'GPUBOX')
+        self.assertEqual((host['trend']['io_stall'][-1], host['trend']['util'][-1], host['trend']['cpu'][-1]),
+                         (19.82, 89, 4.0))                             # the one-second readings, not the 3-s sample
+        for width in (80, 110, 140):
+            lines = deck.render(snap, width, 60)
+            self.assertEqual([deck.visible(line) for line in lines], [width] * 60)
+        plain = deck.ANSI.sub('', '\n'.join(deck.render(snap, 130, 60))).splitlines()
+        remote = plain[next(i for i, line in enumerate(plain) if 'GPUBOX' in line):]
+        labels = ('GPU', 'CPU', 'decode', 'prefill', 'Gufo I/O', 'NVMe read', 'NVMe write', 'RAM', 'GTT')
+        rows = {line[2:13].strip(): line for line in remote if line[2:13].strip() in labels}
+        self.assertEqual(list(rows), list(labels))                     # this order, storage right under IO stall
+        for label, line in rows.items():
+            self.assertTrue(line[23] != ' ' and line[24:26] == '  ', label)   # every value ends in the same column
+        self.assertNotIn('disk /', '\n'.join(remote))                 # no capacity row for the file system
+        self.assertEqual(rows['GPU'].split()[1], '89%')                # the value now is the graph's newest sample
+        self.assertIn('19.8%', rows['Gufo I/O'])
+        self.assertIn('Host I/O 18.1%', rows['Gufo I/O'])                # the engine's and the host's stall, each named
+        self.assertRegex(rows['RAM'], r'/ 60\.0 GiB   avail 20\.0 GiB   min 20\.0 GiB \d\d:\d\d')   # min with its time
+        self.assertEqual(rows['RAM'].split()[1:3], ['40.0', 'GiB'])     # bars show the used share, like GTT
+        read, write = rows['NVMe read'], rows['NVMe write']
+        self.assertEqual(read.split()[2:4], ['82.4', 'MiB/s'])
+        self.assertEqual(write.split()[2:4], ['12.3', 'MiB/s'])
+        self.assertIn("17'914 IOPS   await  1.53 ms   QD  27.4    56°C", read)
+        self.assertIn('842 IOPS   await  0.92 ms', write)
+        self.assertEqual(read.index('IOPS'), write.index('IOPS'))       # operations and await in fixed columns
+        graph = slice(26, 42)                                           # the 16-s graph column of every row
+        self.assertTrue(read[graph].strip() and write[graph].strip())   # both directions draw their history
+        rows_before = len(deck.render(snap, 130, 200))
+        stale = self.monitor.snapshot(3 + infra.STALE_SECONDS + 1)       # no sample for a while: same rows, as —
+        frame = deck.render(stale, 130, 200)
+        self.assertEqual(len(frame), rows_before)
+        nvme = next(line for line in frame if deck.ANSI.sub('', line).lstrip().startswith('NVMe read'))
+        self.assertTrue(nvme.startswith(deck.GREY))
+        self.assertIn('— MiB/s', deck.ANSI.sub('', nvme))
+        self.assertIn('— IOPS   await     — ms', deck.ANSI.sub('', nvme))
+
+    def test_a_cancelled_strata_request_reads_cancel(self):
+        # 2026-12-14: PolyStrata reports `finish: cancel`; the table showed the catch-all `ended` for it.
+        for finish in ('cancel', 'cancelled'):
+            row = infra.strata_row(dict(id='cb8eb6cd3b52', time=time.time() - 30, duration_s=20, finish=finish,
+                                        prompt_tokens=22942, output_tokens=64), 100.0)
+            self.assertEqual((row['status'], deck.result_word(row)), ('cancelled', 'cancel'))
+        self.assertEqual(deck.result_word(dict(status='done')), '')
+
+    def test_every_grid_value_keeps_the_graph_in_its_columns(self):
+        # 2026-12-14: `134.0 tok/s` was one character wider than the value column and moved the decode graph right.
+        rates = [0.0, 5.0, 55.1, 134.0, 999.94, 999.96, 2362.0, 12345.0]
+        values = ([f'{deck.rate_text(v)} tok/s' for v in rates] + ['— tok/s', '0.0 MiB/s', '99.9 MiB/s', '100.0 MiB/s',
+                  '1234 MiB/s', '13350 MiB/s', '— MiB/s', '100.0%', '— GiB', '123.4 GiB'])
+        starts = {deck.ANSI.sub('', deck.grid_text('NVMe write', value, '▁▂▃')).index('▁') for value in values}
+        self.assertEqual(starts, {2 + deck.GRID_LABEL + deck.GRID_NOW + 2})
+        self.assertEqual(deck.rate_text(999.96), '1000')
+
+    def test_a_host_without_readings_keeps_every_row_in_place(self):
+        # Before 2026-12-14 a stale host lost its temperature fields (the slot LEDs reflowed) and its GTT row.
+        hw = dict(ram_total=60 * 2**30, ram_available=20 * 2**30, cpu=5.0, cpu_thermal=dict(temp=60),
+                  gpus=[dict(name='AMD Radeon 8060S Graphics', util=50, temp=61, watts=80.0,
+                             gtt_used=20 * 2**30, gtt_total=56 * 2**30, vram_used=2 * 2**30, vram_total=2 * 2**30)])
+        slots = [{'id': i, 'is_processing': False, 'n_ctx': 262144} for i in range(4)]
+        for t in range(3):
+            self.host.ingest(None, hw, t)
+            self.host.ingest('Inference', dict(self.sample, slots=slots), t)
+            self.monitor.snapshot(t)
+        def places(now):
+            lines = [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(now), 130, 60)]
+            remote = lines[next(i for i, line in enumerate(lines) if 'GPUBOX' in line):]
+            found = {}
+            for index, line in enumerate(remote):
+                key = line[:16].strip()
+                for label in ('GPU', 'CPU', 'RAM', 'GTT', 'slot  phase', '#0', '#3', 'result'):
+                    if key.startswith(label):
+                        found.setdefault(label, index)
+            return found, sum('°C' in line for line in remote)
+        live, live_temperatures = places(2)
+        stale, stale_temperatures = places(2 + infra.STALE_SECONDS + 5)
+        self.assertEqual(live, stale)
+        self.assertEqual(len(live), 8)
+        self.assertEqual(live_temperatures, stale_temperatures)          # the temperature fields keep their place
+
+    def test_overview_without_storage_keeps_its_rows(self):
+        host = dict(name='LOCAL', platform='Windows', state='', age=0.5, unified_memory=False, endpoints=[],
+                    hardware=dict(ram_total=32 * 2**30, ram_available=8 * 2**30,
+                                  gpus=[dict(name='NVIDIA test GPU', util=9, temperature=50, power=47.8,
+                                             vram_used=7 * 2**30, vram_total=8 * 2**30)]))
+        plain = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(dict(now=1.0, wall_offset=0.0, hosts=[host]),
+                                                                       120, 30, {})))
+        self.assertNotIn('NVMe', plain)
+        self.assertNotIn('IO stall', plain)
+        # A stopped server is one status line: no slot or rate rows of dashes under it.
+        host['endpoints'] = [dict(name='127.0.0.1:8195', adapter='llama.cpp', engine=None, port=8195, state='offline',
+                                  models=None, slots=None, rates={}, history=[], kv_pool=None, age=None, group=None)]
+        plain = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(dict(now=1.0, wall_offset=0.0, hosts=[host]),
+                                                                       120, 30, {}))).splitlines()
+        title = next(i for i, line in enumerate(plain) if '8195' in line)
+        self.assertEqual(plain[title].split(), ['llama.cpp', ':8195', 'offline'])
+        self.assertEqual(plain[title + 1].strip(), '')
 
     def test_amdgpu_name_from_libdrm_table(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1034,9 +1232,9 @@ class ProfileGroupTests(unittest.TestCase):
         self.assertTrue(views['Bulk-S']['standby'])
         self.assertEqual(views['Inference']['alternatives'], [])
         lines = self.screen(2)
-        self.assertTrue(any(line.startswith('  Inference · coder (llama.cpp :18194)  ready') for line in lines))
+        self.assertTrue(any(line.startswith('  llama.cpp :18194   ready') for line in lines))
         self.assertFalse(any('standby' in line or 'Bulk-S' in line or ':18300' in line for line in lines))
-        self.assertEqual(sum(line.count(':18194 slot') for line in lines), 4)
+        self.assertEqual(led_fields(lines), 4)
         self.units(5, bulk='failed')                                  # a failed start of the other profile is named
         lines = [line.rstrip() for line in self.screen(6)]
         self.assertIn('    profile  Bulk-S :18300 (bulk failed)', lines)
@@ -1048,14 +1246,14 @@ class ProfileGroupTests(unittest.TestCase):
         self.host.ingest('Inference', dict(model_status=None), 3)
         self.host.ingest('Bulk-S', dict(model_status=None), 3)
         lines = self.screen(4)
-        self.assertTrue(any('Inference (llama.cpp :18194)  switching to bulk' in line for line in lines))
-        self.assertEqual(sum(line.count(':18194 slot') for line in lines), 4)          # height kept during the switch
+        self.assertTrue(any('llama.cpp :18194   switching to bulk' in line for line in lines))
+        self.assertEqual(led_fields(lines), 4)                        # height kept during the switch
         self.units(40, coder='inactive', bulk='active', switching=False, target='bulk')
         self.host.ingest('Bulk-S', self.sample(2, 131072), 40)
         lines = self.screen(41)
-        self.assertTrue(any(line.startswith('  Bulk-S · bulk (llama.cpp :18300)  ready') for line in lines))
+        self.assertTrue(any(line.startswith('  llama.cpp :18300   ready') for line in lines))
         self.assertFalse(any('Inference :18194' in line or 'Inference · coder' in line for line in lines))
-        self.assertEqual((sum(line.count(':18300 slot') for line in lines), sum(line.count(':18194 slot') for line in lines)), (2, 0))
+        self.assertEqual(led_fields(lines), 2)                        # bulk's two slots, no port: one endpoint
 
     def test_chosen_but_unreachable_stays_shown_with_its_profile(self):
         self.units(1)
@@ -1064,7 +1262,7 @@ class ProfileGroupTests(unittest.TestCase):
         self.host.ingest('Inference', dict(model_status=None), 30)
         self.host.ingest('Bulk-S', dict(model_status=None), 30)
         lines = self.screen(31)
-        self.assertTrue(any(line.startswith('  Inference · coder (llama.cpp :18194)  API unreachable') for line in lines))
+        self.assertTrue(any(line.startswith('  llama.cpp :18194   API unreachable') for line in lines))
         self.assertFalse(any('Bulk-S' in line for line in lines))
 
     def test_embeddings_without_detail_rows_and_ended_test_servers_leave(self):
@@ -1079,7 +1277,8 @@ class ProfileGroupTests(unittest.TestCase):
         self.host.endpoints[key].journal = [dict(slot=0, task=i, end=-10 + i, source='log', status='done') for i in range(5)]
         self.host.ingest('!discovery', {'available': True, 'listeners': []}, 5)
         lines = self.screen(6)
-        self.assertTrue(any(line.startswith('  Embeddings (llama.cpp)  ready · embeddings  qwen3-embedding') for line in lines))
+        self.assertTrue(any(line.startswith('  Embeddings   llama.cpp   ready   0/2 busy   qwen3-embedding')
+                            for line in lines))
         start = next(i for i, line in enumerate(lines) if line.startswith('  Embeddings'))
         self.assertFalse(any(line.startswith('        prompt') for line in lines[start:start + 6]))
         self.assertFalse(any(':18197' in line or line.startswith('  ended') for line in lines))
@@ -1098,18 +1297,18 @@ class ProfileGroupTests(unittest.TestCase):
         lines = self.screen(21)
         self.assertFalse(any('no profile running' in line or 'Inference' in line or 'Bulk-S' in line for line in lines))
         self.assertFalse(any('API unreachable' in line or line.startswith('    #') and 'offline' in line for line in lines))
-        self.assertTrue(any(line.startswith('  gufo :18196 (gufo)') for line in lines))
+        self.assertTrue(any(line.startswith('  Gufo :18196') for line in lines))
         self.assertFalse(any('No inference endpoint observed' in line for line in lines[6:]))
-        self.assertEqual((sum(line.count(':18194 slot') for line in lines), sum(line.count(':18196 slot') for line in lines)),
-                         (0, 1))
+        self.assertEqual(led_fields(lines), 1)                        # the test server's one slot
         self.units(30, coder='failed')
         lines = [line.rstrip() for line in self.screen(31)]
         self.assertIn('  Inference  no profile running   Inference :18194 (coder failed)', lines)
-        self.assertEqual(sum(line.count(':18194 slot') for line in lines), 0)
+        self.assertEqual(led_fields(lines), 1)                        # only the test server's slot has an LED
         self.units(40, coder='activating', switching=True)          # a profile switch coder: the old place returns
         lines = self.screen(41)
-        self.assertTrue(any('Inference · coder (llama.cpp :18194)  switching to coder' in line for line in lines))
-        self.assertEqual(sum(line.count(':18194 slot') for line in lines), 4)
+        self.assertTrue(any('llama.cpp :18194   switching to coder' in line for line in lines))
+        # Two endpoints with LEDs on the host (the test server still runs): the captions name their ports.
+        self.assertEqual(sum(line.count(':18194 #') for line in lines), 4)
 
     def test_probe_reads_unit_states_and_the_last_switch_target(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1138,8 +1337,8 @@ class ProfileGroupTests(unittest.TestCase):
         self.host.ingest('Inference', self.sample(4, 262144), 1)
         self.host.ingest('Bulk-S', dict(model_status=None), 1)
         lines = self.screen(2)
-        self.assertTrue(any(line.startswith('  Inference (llama.cpp :18194)  ready') for line in lines))
-        self.assertEqual(sum(line.count(':18194 slot') for line in lines), 4)
+        self.assertTrue(any(line.startswith('  llama.cpp :18194   ready') for line in lines))
+        self.assertEqual(led_fields(lines), 4)
 
 
 class LocalProbeTests(unittest.TestCase):
@@ -1210,7 +1409,7 @@ class LocalProbeTests(unittest.TestCase):
         self.assertEqual((view['state'], view['platform'], view['hardware']['ram_total']), ('', 'Linux', 1))
         remote = self.host(name='GPUBOX', ssh='gpubox')
         remote.ingest(None, dict(ram_total=1), 1)
-        self.assertEqual(remote.view(1)['state'], 'connected')
+        self.assertEqual(remote.view(1)['state'], 'SSH connected')
 
     @unittest.skipUnless(Path('/proc/self/stat').exists(), 'needs /proc')
     def test_ending_a_local_probe_ends_the_followers_it_started(self):
@@ -1247,3 +1446,237 @@ class LocalProbeTests(unittest.TestCase):
             host.close()
             thread.join(5)
         self.assertFalse(thread.is_alive())
+
+
+class ClientReachTests(unittest.TestCase):
+    """An endpoint's client URL is checked from the computer InferDeck runs on, apart from the probe on the host."""
+
+    def serve(self, status):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get('Authorization')))
+                self.send_response(status)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_address[1]}', seen
+
+    def inventory(self, url):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name, 'infrastructure.json')
+        path.write_text(json.dumps(dict(local='LAPTOP', hosts=[dict(name='GPUBOX', ssh='gpubox', endpoints=[
+            dict(name='Inference', adapter='gufo', port=8080, client_url=url)])])), encoding='utf-8')
+        return infra.inventory(path)
+
+    def test_the_inventory_takes_an_http_url_with_a_host_and_nothing_else(self):
+        for url in ('http://127.0.0.1:18194', 'https://box.example/api', 'http://[::1]:8080/v1/chat/completions'):
+            self.assertEqual(self.inventory(url)['hosts'][0]['endpoints'][0]['client_url'], url)
+        for url in ('ftp://box/x', 'http://', 'http://user:secret@box/', 'http://box:port/', 'http://box/a b', 18194):
+            with self.assertRaises(ValueError, msg=url):
+                self.inventory(url)
+
+    def test_the_check_asks_a_light_route_on_the_clients_base_url(self):
+        self.assertEqual(infra.client_check_url('http://127.0.0.1:18194/v1/chat/completions', 'gufo'),
+                         'http://127.0.0.1:18194/health')
+        self.assertEqual(infra.client_check_url('https://box/api', 'openai'), 'https://box/api/v1/models')
+        self.assertEqual(infra.client_check_url('https://box/api/v1', 'llama.cpp'), 'https://box/api/health')
+        self.assertEqual(infra.client_target('https://box/api'), 'box:443')
+        self.assertEqual(infra.client_target('http://[::1]:8080/'), '[::1]:8080')
+
+    def test_an_answer_counts_as_reached_and_no_key_is_sent(self):
+        url, seen = self.serve(200)
+        result = infra.check_client(url + '/v1/chat/completions', 'gufo')
+        self.assertEqual((result['ok'], result['code'], result['text']), (True, 200, None))
+        self.assertEqual(seen, [('/health', None)])
+        url, _ = self.serve(401)
+        self.assertEqual(infra.check_client(url, 'openai')['code'], 401)
+        self.assertTrue(infra.check_client(url, 'openai')['ok'])
+        url, _ = self.serve(502)                         # a proxy that answers while what is behind it does not
+        self.assertEqual((infra.check_client(url, 'gufo')['ok'], infra.check_client(url, 'gufo')['code']), (False, 502))
+
+    def test_a_port_where_nothing_listens_reads_connection_refused(self):
+        import socket
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        result = infra.check_client(f'http://127.0.0.1:{port}', 'gufo')
+        self.assertEqual((result['ok'], result['code'], result['text']), (False, None, 'connection refused'))
+
+    def test_the_probe_on_the_host_is_not_told_the_client_url(self):
+        config = self.inventory('http://127.0.0.1:18194')['hosts'][0]
+        host = infra.RemoteHost(config, deck.LlamaCppSource, deck.parse_prometheus, origin='LAPTOP')
+        self.assertNotIn('client_url', json.dumps(host.probe_options()))
+        self.assertEqual(config['endpoints'][0]['client_url'], 'http://127.0.0.1:18194')
+
+    def test_the_view_says_from_where_and_what_was_observed(self):
+        config = self.inventory('http://127.0.0.1:18194/v1/chat/completions')['hosts'][0]
+        host = infra.RemoteHost(config, deck.LlamaCppSource, deck.parse_prometheus, origin='LAPTOP')
+        client = host.view(0)['endpoints'][0]['client']
+        self.assertEqual((client['origin'], client['target'], client['ok']), ('LAPTOP', '127.0.0.1:18194', None))
+        self.assertIn('LAPTOP → 127.0.0.1:18194   checking', deck.ANSI.sub('', deck.client_text(client, 15)))
+        stop = threading.Event()
+        calls = []
+
+        def refused(url, adapter):
+            calls.append((url, adapter))
+            stop.set()
+            return dict(ok=False, code=None, ms=None, text='connection refused')
+
+        host.watch_clients(stop, check=refused)
+        self.assertEqual(calls, [('http://127.0.0.1:18194/v1/chat/completions', 'gufo')])
+        now = host.clients['Inference']['at']
+        client = host.view(now)['endpoints'][0]['client']
+        self.assertEqual(deck.ANSI.sub('', deck.client_text(client, 15)),
+                         'LAPTOP → 127.0.0.1:18194   connection refused')
+        stale = deck.ANSI.sub('', deck.client_text(dict(client, age=40), 15))
+        self.assertTrue(stale.endswith('connection refused   checked 40 s ago'), stale)
+        reached = deck.ANSI.sub('', deck.client_text(dict(client, ok=True, code=401, ms=3, text=None), 15))
+        self.assertEqual(reached, 'LAPTOP → 127.0.0.1:18194   HTTP 401   3 ms   no key sent')
+
+    def test_the_overview_shows_the_client_line_under_its_endpoint(self):
+        config = self.inventory('http://127.0.0.1:18194')['hosts'][0]
+        host = infra.RemoteHost(config, deck.LlamaCppSource, deck.parse_prometheus, origin='LAPTOP')
+        host.clients['Inference'] = dict(ok=False, code=None, ms=None, text='connection refused', at=0)
+        host.ingest(None, dict(ram_total=1), 0)
+        snap = dict(now=1.0, wall_offset=0.0, hosts=[host.view(1)])
+        lines = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(snap, 120, 30, {}))).splitlines()
+        rule = next(l for l in lines if 'GPUBOX' in l)
+        self.assertIn('SSH connected', rule)
+        title = next(l for l in lines if ':18194   ' in l)
+        self.assertIn('LAPTOP → 127.0.0.1:18194   connection refused', title)    # in the endpoint's status line
+        no_client = infra.RemoteHost(dict(config, endpoints=[dict(config['endpoints'][0], client_url=None)]),
+                                     deck.LlamaCppSource, deck.parse_prometheus)
+        self.assertNotIn(' → ', '\n'.join(deck.infrastructure_frame(dict(snap, hosts=[no_client.view(1)]), 120, 30, {})))
+
+
+class ObservationFindingsTests(unittest.TestCase):
+    """Findings of 2026-12-11 and 12: nothing old, and nothing from another server, is shown as current. Every
+    fix keeps the number of rows."""
+    setUp = ProfileGroupTests.setUp
+    sample = ProfileGroupTests.sample
+    units = ProfileGroupTests.units
+    screen = ProfileGroupTests.screen
+
+    def test_rates_are_missing_not_zero_when_no_slot_has_a_reading(self):
+        kept = dict(endpoints=[dict(slots=[dict(id=0, phase='no data', activity='no data', observed=None)])])
+        self.assertEqual(infra.slot_rates(kept), (None, None))
+        idle = dict(endpoints=[dict(slots=[dict(id=0, phase='idle', activity='idle', observed=False)])])
+        self.assertEqual(infra.slot_rates(idle), (0.0, 0.0))
+        # An engine with slots is replaced by one without (/slots 404): the slot rows stay, the host rate reads —.
+        self.units(1)
+        self.host.ingest('Inference', self.sample(4, 262144), 1)
+        before = self.screen(2)
+        def remote_rates(lines):
+            remote = lines[next(i for i, line in enumerate(lines) if 'GPUBOX' in line):]
+            return [line.split()[:3] for line in remote if line.strip().startswith(('decode ', 'prefill '))]
+        no_slots = dict(model_status=200, models=['other'], health_status=200, health='ok', slots_status=404)
+        self.units(8)
+        self.host.ingest(None, dict(gpus=[dict(temp=64, util=98)], ram_available=13e9, ram_total=59e9), 8)
+        self.host.ingest('Inference', no_slots, 8)
+        # Within STALE_SECONDS of the last /slots answer the last slot rows stand in (one failed read is no change).
+        self.assertEqual(remote_rates(self.screen(9)), [['decode', '0.0', 'tok/s'], ['prefill', '0.0', 'tok/s']])
+        self.units(20)
+        self.host.ingest(None, dict(gpus=[dict(temp=64, util=98)], ram_available=13e9, ram_total=59e9), 20)
+        self.host.ingest('Inference', no_slots, 20)
+        after = self.screen(21)                                        # rows kept without readings: the rate reads —
+        self.assertEqual(remote_rates(after), [['decode', '—', 'tok/s'], ['prefill', '—', 'tok/s']])
+        self.assertEqual(len(after), len(before))
+
+    def test_gpu_process_rows_say_when_they_are_old(self):
+        trends = infra.HostTrends()
+        process = dict(pid=7, name='gufo', activity='active', ports=[18194])
+        host = dict(name='h', hardware=dict(gpu_processes=[process]), endpoints=[])
+        trends.annotate([host], 1)
+        self.assertFalse(host['process_stale'])
+        def rows(host, now):
+            snap = dict(now=float(now), wall_offset=0.0, hosts=[dict(host, platform='Linux', state='connected', age=0)])
+            plain = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(snap, 120, 20, {}))).splitlines()
+            first = next(i for i, l in enumerate(plain) if l.startswith('  PID '))
+            return plain[first:first + infra.PROCESS_ROWS]
+        fresh = rows(host, 1)
+        host = dict(name='h', hardware={}, endpoints=[])               # disconnected: no process list
+        trends.annotate([host], 30)
+        self.assertTrue(host['process_stale'])
+        old = rows(host, 30)
+        self.assertEqual(len(old), len(fresh))
+        self.assertEqual(old[0].split(), ['PID', '7', 'gufo', 'stale'])
+        self.assertNotIn('active', old[0])
+
+    def test_the_title_stays_while_the_switcher_is_unknown(self):
+        # The title names endpoint and engine, not the profile: an unknown switcher state changes nothing in it.
+        self.units(1)
+        self.host.ingest('Inference', self.sample(4, 262144), 1)
+        self.assertTrue(any(l.startswith('  llama.cpp :18194   ready') for l in self.screen(2)))
+        view = self.host.view(40)['endpoints'][0]                      # the switcher's state is 39 s old
+        self.assertEqual((view['profile'], view['profile_last']), (None, 'coder'))
+        self.assertTrue(any(l.startswith('  llama.cpp :18194   stale') for l in self.screen(40)))
+        self.units(50, coder='inactive')                               # known again, and nothing chosen
+        self.assertIsNone(self.host.view(50)['endpoints'][0]['profile_last'])
+
+    def test_the_recent_table_marks_where_another_process_took_the_port(self):
+        row = lambda task, end: dict(slot='–', task=task, end=end, source='journal', status='done')
+        ep = self.host.endpoints['Inference']
+        self.units(1)
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo', owner_pid=100), 1)
+        ep.journal = [row(3, 4), row(2, 3), row(1, 2)]
+        plain = self.screen(5)
+        self.assertFalse(any('rows below' in l for l in plain))
+        self.units(10)
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo', owner_pid=200), 10)   # restarted
+        ep.journal = [row(4, 12)] + ep.journal
+        self.units(13)
+        lines = self.screen(13)
+        self.assertEqual(len(lines), len(plain))                       # the line takes a row, it adds none
+        table = ['row' if done_row(l) else l.split()[0] for l in lines if done_row(l) or 'rows below' in l]
+        self.assertEqual(table, ['row', '──', 'row', 'row', 'row'])
+        marker = next(l for l in lines if 'rows below' in l)
+        self.assertIn('Gufo restarted, rows below are from before', marker)
+        self.units(20)
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='loom-serve', owner_pid=300), 20)
+        self.units(21)
+        lines = self.screen(21)
+        self.assertEqual(len(lines), len(plain))
+        markers = [l for l in lines if 'rows below' in l]
+        self.assertIn('another server answers here, rows below are from Gufo', markers[0])
+        self.assertIn('Gufo restarted', markers[1])
+        first = next(i for i, l in enumerate(lines) if 'rows below' in l)
+        self.assertTrue(done_row(lines[first + 1]))
+
+    def test_a_boundary_takes_a_row_and_is_left_out_with_nothing_below_it(self):
+        row = lambda end: dict(end=end)
+        self.assertEqual(deck.mark_boundaries([row(5)], ['r5'], [dict(at=3, engine='gufo', same=True)], 0.0, 6), ['r5'])
+        marked = deck.mark_boundaries([row(12), row(4)], ['r12', 'r4'], [dict(at=10, engine='gufo', same=True)], 0.0, 2)
+        self.assertEqual(marked, ['r12', ''])
+        self.assertEqual(deck.mark_boundaries([row(12)], ['r12'], [], 0.0, 6), ['r12'])
+
+    def test_the_line_under_no_endpoint_names_the_search_by_process(self):
+        def frame(discover):
+            host = dict(name='LAPTOP', platform='Windows', state='', age=0, hardware={}, endpoints=[],
+                        candidates=['127.0.0.1:8080', '127.0.0.1:11434'], discover=discover, unified_memory=False)
+            snap = dict(now=1.0, wall_offset=0.0, hosts=[host])
+            return deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(snap, 120, 20, {}))).splitlines()
+        with_search, without = frame(True), frame(False)
+        line = next(l for l in with_search if '127.0.0.1:8080' in l)
+        self.assertTrue(line.rstrip().endswith('other ports: found by their process'), line)
+        self.assertFalse(any('found by their process' in l for l in without))
+        self.assertEqual(len(with_search), len(without))
+
+    def test_a_port_owner_seen_only_now_and_then_makes_no_boundary(self):
+        ep = self.host.endpoints['Inference']
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo'), 1)       # no PID seen yet
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo', owner_pid=5), 2)
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo'), 3)
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo', owner_pid=5), 4)
+        self.assertEqual(ep.boundaries, [])
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo', owner_pid=6), 5)
+        self.assertEqual([(b['at'], b['engine'], b['same']) for b in ep.boundaries], [(5, 'gufo', True)])

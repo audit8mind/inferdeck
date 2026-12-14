@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.7.0 — 2026-12-14
+
+Added
+
+- Client check: an endpoint can carry `client_url`, the address its clients use. InferDeck checks it every five
+  seconds from the computer it runs on (health route, no key, no inference request). The endpoint's status line
+  shows the result, e.g. `LAPTOP → 127.0.0.1:18194   HTTP 200   26 ms`, or what failed (`connection refused`).
+  Before, a remote endpoint could read `ready` while a client here could not reach it (a missing SSH tunnel).
+- Linux hosts: storage, sampled once per second by the probe from `/proc` and sysfs, without root.
+  - An I/O stall graph: the share of each second in which the engine's cgroup was stalled on I/O (PSI `full`),
+    named after the engine (`Gufo I/O`), with the host's share beside it (`Host I/O`).
+  - `NVMe read` and `NVMe write` graphs on one scale, with IOPS, `await` per operation, the mean queue depth
+    (`QD`) and the NVMe temperature beside them.
+- The overview's title shows the version. Between releases it ends in `-dev`.
+
+Changed
+
+- Host overview, one grid per host: name, value now, the last 10 to 24 seconds or a capacity bar, details.
+  - GPU, CPU, decode, prefill, I/O stall and disk throughput are graphs in the same columns, one sample per second,
+    so a decode drop can be read against the others. On Linux the probe reads CPU and GPU load once per second
+    for this (about 0.47 ms of CPU per second on the reference host).
+  - RAM, GTT and VRAM read `used / total`, `avail`, and for RAM `min` with the time it was seen.
+  - GPU names keep their identifying part (`RTX 5060 Laptop`, `Radeon 8060S`); power is in watts, on an APU as
+    `SoC`.
+  - GPU process rows read `PID` and the model file with its folder (two model sets can hold files of the same
+    name); the process name only when it names no file. An unused second place stays blank.
+  - Temperatures are only in the LED digits. Slot LEDs read `#0` and `~tok/s` only with a rate; the port only when
+    a host shows the LEDs of more than one endpoint.
+- Endpoints: one status line with engine and port (`Gufo :18194`), state, slot occupancy (`1/4 busy`) and the
+  client check. The configured name is not repeated; served names appear only where no `PID` row names the model
+  file.
+  - Slots form a table, one row per slot (`context / 262'144`, `prefix`, `fresh`, `req`); the detail rows and the
+    `Last server` line are gone, live rates are in the LEDs. `no observed token progress` appears from 3 s on.
+  - The recent table reads `result ended req dur prompt reuse fresh prefill output decode TTFT` and names its
+    source once in the header (`journal`). The first column names only outcomes other than a normal end; request
+    numbers are plain digits. Narrower terminals show the same names, one or two lines per request.
+  - Embedding servers and servers without `/slots` (stopped, or no slot API) take one line, e.g.
+    `Embeddings   llama.cpp   ready   0/2 busy   qwen3-embedding`.
+- Text: the clock at the right end of the title row; host titles read `GPUBOX  Linux` and `SSH connected`; fields
+  three spaces apart, a qualifier after a comma (`ready, metrics unavailable`); missing readings and unlit LED
+  segments are fainter.
+- Windows: `inferdeck.cmd` titles the window `InferDeck` instead of the shortcut's name and the command line.
+
+Fixed
+
+- Host overview: nothing old, and nothing from another server, reads as current.
+  - `decode` and `prefill` read `—` instead of `0.0 tok/s` when no slot has a reading.
+  - The recent table marks where another process took over the port: `── 17:11:24 Gufo restarted, rows below are
+    from before ──`, or `another server answers here, rows below are from Gufo`. The line takes one of the
+    table's rows.
+  - GPU process rows of a host that sends no process list (disconnected, stale) are greyed and read `stale`.
+  - An endpoint keeps its block, as `stale`, while the profile switcher's state is unknown.
+- Host overview: rows keep their place. A host without fresh readings keeps its temperature fields (before, the
+  slot LEDs reflowed) and its GTT/VRAM row; an LED field keeps its width when its caption changes; no value moves
+  its graph (`134.0 tok/s` had moved the decode graph one column).
+- Windows: the line under `No inference endpoint observed` says that servers on other ports are found by their
+  process.
+- A request PolyStrata reports as cancelled (`finish: cancel`) reads `cancel` in the recent table instead of the
+  catch-all `ended`.
+
+Documentation
+
+- README: a new recording of 0.7.0 watching both machines, 256 seconds in real time. The 0.6.1 recording stays in
+  `evidence/video`.
+- `docs/host-overview.md` describes the grid, the status line and the tables, with a new frame
+  (`evidence/frames/inferdeck-0.7.0-linux-four-requests-120x30.svg`). `probes/overview_frames.py` feeds the
+  probe's one-second readings, so the frame's graphs fill.
+
+
 ## 0.6.1 — 2026-12-13
 
 Documentation
