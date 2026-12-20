@@ -4,7 +4,9 @@ Fake llama.cpp and Ollama servers run on free localhost ports, and a recorded re
 real llama.cpp b12588 server (tests/fixtures) is replayed through the trackers. No inference request,
 GPU or network is needed. The Windows API tests are skipped on other systems.
 """
+import contextlib
 import http.server
+import io
 import json
 import os
 import random
@@ -15,6 +17,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 import inferdeck as top
 
@@ -266,6 +269,19 @@ class SlotSemantics(unittest.TestCase):
         self.source.ingest(4.6, dict(slots=(None, None, 'timeout'), health=(200, None, None)))
         self.assertIsNone(self.slot(self.source.view(4.6))['decode_eta'])
 
+    def test_slot_timeout_and_expiry_clear_live_values_until_next_reply(self):
+        feed(self.source, 1, [busy(decoded=5)])
+        feed(self.source, 2, [busy(decoded=15)])
+        self.source.ingest(3, dict(slots=(None, None, 'timeout'), health=(200, None, None)))
+        for now in (3, 20):
+            view = self.source.view(now)
+            slot = self.slot(view)
+            self.assertIsNone(slot['observed'])
+            self.assertFalse(slot['running'])
+            self.assertIsNone(slot['decode_rate'])
+            self.assertEqual(slot['phase'], 'no data')
+            self.assertTrue(self.slot(feed(self.source, now + .5, [busy(decoded=25)]))['running'])
+
     def test_decode_eta_needs_a_finite_limit_and_positive_remaining_count(self):
         feed(self.source, 0.0, [busy(decoded=5, remain=95)])
         for limit, remaining in ((-1, 90), (0, 90), (None, 90), (100, 0), (100, -1), (100, None), (100, 101)):
@@ -480,6 +496,83 @@ class ServerLog(unittest.TestCase):
 
 # ---------------------------------------------------------------- HTTP sources against fake servers
 
+class DirectEndpointTests(unittest.TestCase):
+    def test_reject_non_http_before_starting_collectors(self):
+        for flag in ('--llamacpp-url', '--ollama-url'):
+            for url in ('https://example.invalid', 'https://example.invalid:8443/proxy',
+                        'ftp://example.invalid', 'http://localhost:bad', 'http:///missing'):
+                with self.subTest(flag=flag, url=url), patch.object(top, 'Monitor') as start:
+                    err = io.StringIO()
+                    with self.assertRaises(SystemExit) as failure, contextlib.redirect_stderr(err):
+                        top.main([flag, url, '--once'])
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn(flag, err.getvalue())
+                    start.assert_not_called()
+                    with self.assertRaises(ValueError):
+                        top.HttpClient(url)
+
+    def test_capture_rejects_https_before_creating_an_output_file(self):
+        from probes import capture_slots
+        with tempfile.TemporaryDirectory() as folder:
+            target = os.path.join(folder, 'capture.jsonl')
+            with patch.object(sys, 'argv', ['capture_slots', 'https://example.invalid:8080', target, '1']), \
+                    patch.object(http.client, 'HTTPConnection') as connect, contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as failure:
+                capture_slots.main()
+            self.assertEqual(failure.exception.code, 2)
+            self.assertFalse(os.path.exists(target))
+            connect.assert_not_called()
+
+    def test_a_web_server_replacing_a_live_engine_has_no_live_slots(self):
+        s = top.LlamaCppSource('http://localhost:41801')
+        feed(s, 1, [busy()])
+        with patch.object(s.client, 'get', return_value=(404, b'not found', None)) as request:
+            s.ingest(2, s.fetch(2))
+            self.assertIn('/props', [call.args[0] for call in request.call_args_list])
+        self.assertEqual(s.state, 'unrecognized API')
+        self.assertFalse(s.view(2)['slots'])
+        self.assertEqual(feed(s, 3, [released(2, 100)])['state'], 'online')
+
+    def test_duplicate_base_urls_collapse_but_distinct_proxy_paths_do_not(self):
+        options = top.parse_options(['--no-ollama', '--llamacpp-url', 'http://localhost:80/a/',
+                                     '--llamacpp-url', 'http://localhost/a', '--llamacpp-url', 'http://localhost/b'])
+        self.assertEqual([s.label for s in top.Monitor(options).sources], ['localhost:80/a', 'localhost:80/b'])
+
+    def test_explicit_url_wins_over_a_different_adapter_default(self):
+        options = top.parse_options(['--ollama-url', 'http://localhost:8080', '--no-discover'])
+        on_port = [s for s in top.Monitor(options).sources if s.port == 8080]
+        self.assertEqual([s.kind for s in on_port], ['Ollama'])
+
+    def test_a_generic_web_server_is_never_online_on_a_default_or_explicit_port(self):
+        for code, body in ((404, b'not found'), (200, b'<html>home</html>'), (200, b'{"status":"ok"}')):
+            monitor = top.Monitor(top.parse_options(['--no-discover', '--no-ollama']))
+            source = monitor.sources[1]
+            with patch.object(source.client, 'get', return_value=(code, body, None)):
+                source.ingest(1, source.fetch(1))
+            self.assertEqual(source.state, 'unrecognized API')
+            self.assertFalse(monitor.snapshot(1)['hosts'][0]['endpoints'])
+            self.assertFalse(source.ever_online)
+            self.assertNotIn('online', plain(top.render(snapshot_with(source, 1), 120, 30)))
+
+    def test_disabled_slots_need_positive_engine_evidence_and_can_recover(self):
+        s = top.LlamaCppSource('http://localhost:42001')
+        no_slots = dict(slots=(404, None, None), health=(200, {'status': 'ok'}, None),
+                        metrics=(200, {'process_cpu_seconds_total': 2}, None), props=(404, None, None))
+        s.ingest(1, no_slots)
+        self.assertEqual(s.state, 'unrecognized API')
+        for key, value in [('props', {'build_info': 'b12345'}), ('metrics', {'llamacpp:requests_processing': 0})]:
+            s.ingest(2, dict(no_slots, **{key: (200, value, None)}))
+            self.assertEqual(s.state, 'online')
+            self.assertIn('--slots', s.slots_status)
+            s.ingest(3, no_slots)
+            self.assertEqual(s.state, 'unrecognized API')
+        self.assertEqual(feed(s, 4, [busy()])['state'], 'online')
+        s.ingest(5, dict(slots=(503, None, None)))
+        self.assertEqual(s.state, 'loading')
+        s.ingest(6, dict(slots=(403, None, None)))
+        self.assertEqual(s.state, 'access denied')
+
+
 class Sources(unittest.TestCase):
     def setUp(self):
         self.server = FakeServer()
@@ -568,7 +661,7 @@ class Sources(unittest.TestCase):
         other = FakeServer()
         try:
             other.slots = [busy(task=12, cached=100, processed=20, decoded=5)]
-            options = top.parse_options(['--no-gpu', '--interval', '250', '--llamacpp-url', self.server.url,
+            options = top.parse_options(['--no-gpu', '--no-discover', '--interval', '250', '--llamacpp-url', self.server.url,
                                          '--llamacpp-url', other.url, '--llamacpp-url', f'http://127.0.0.1:{free_port()}',
                                          '--ollama-url', self.server.url])
             monitor = top.Monitor(options)
@@ -812,6 +905,13 @@ class Rendering(unittest.TestCase):
                 context = next(line for line in plain(top.render(snap, 120, 30)).splitlines()
                                if line.startswith(' context '))
                 self.assertIn(expected, context)
+
+    def test_candidate_header_keeps_the_shortcuts_at_80_columns(self):
+        title = top.ANSI.sub('', top.render(demo_frame(80, 24), 80, 24)[0])
+        self.assertIn(top.VERSION, title)
+        self.assertIn('i infrastructure', title)
+        self.assertIn('? help', title)
+        self.assertIn('q quit', title)
 
     def test_every_line_has_exactly_the_terminal_width_and_the_frame_the_height(self):
         for at in (8.0, 21.0, 40.0, 75.0):
@@ -1208,6 +1308,177 @@ def strata_live(state='idle', prompt_tokens=None, reused=None, read=None, genera
 def strata_metrics(live, requests=(), at=1795700000.0):
     return dict(engine=dict(version='0.1.66', expert_slots=1077, expert_cache_mib=3444, drafting='off'),
                 live=live, requests=list(requests), time=at)
+
+
+class PolyPressure(unittest.TestCase):
+    line = b'strata-poly: host RAM pressure (avail=2904 MiB < soft_floor=3072 MiB): released 8533 MiB of engine host buffers\r\n'
+
+    def test_tail_ignores_old_partial_and_unrelated_data_and_handles_truncation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'strata.log')
+            reader = top.PolyPressureLog(path)
+            self.assertIsNone(reader.read())
+            with open(path, 'wb') as f:
+                f.write(self.line)
+            self.assertIsNone(reader.read())
+            with open(path, 'ab') as f:
+                f.write(b'other: ' + self.line + self.line[:29])
+            self.assertIsNone(reader.read())
+            with open(path, 'ab') as f:
+                f.write(self.line[29:] + self.line)
+            self.assertEqual(reader.read(), (2, 8533))
+            self.assertIsNone(reader.read())
+            with open(path, 'wb') as f:
+                f.write(self.line.replace(b'8533', b'9'))
+            self.assertEqual(reader.read(), (3, 9))
+
+    def test_only_the_poly_listener_uses_the_adjacent_log_and_repeats_replace_one_info_event(self):
+        import infrastructure
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'strata.log')
+            def describe(pid):
+                if pid == 100:
+                    return dict(pid=pid, name='python.exe', argv=['server.py', '--config', os.path.join(directory, 'config.json')])
+                return dict(pid=pid, name='strata-poly.exe')
+            for disabled in (False, True):
+                args = ['--no-gpu', '--no-ollama', '--llamacpp-url', 'http://127.0.0.1:18215']
+                monitor = top.Monitor(top.parse_options(args+(['--no-server-log'] if disabled else [])))
+                source = monitor.sources[0]
+                monitor.apply_ports(1, {18215: 100}, describe, {100: (101, 'strata-poly.exe')})
+                reader = source.pressure_log
+                if disabled:
+                    self.assertIsNone(reader)
+                    continue
+                self.assertEqual(reader.path, path)
+                with open(path, 'wb') as f:
+                    f.write(self.line)
+                self.assertIsNone(reader.read())
+                for i in (1, 2):
+                    with open(path, 'ab') as f:
+                        f.write(self.line)
+                    source.ingest(i, dict(slots=(200, [], None), health_info=dict(service='strata'),
+                                          pressure=(reader, reader.read())))
+                reports = [(level, text) for at, level, text in monitor.events if 'RAM report' in text]
+                self.assertEqual(reports, [('info', 'Poly :18215 RAM report 8533 MiB (#2)')])
+                server = monitor.snapshot(2)['servers'][0]
+                self.assertEqual(infrastructure.direct_endpoint(server, monitor.processes)['ram_reports'], 2)
+                monitor.apply_ports(4, {18215: 100}, describe, {100: (102, 'strata-poly.exe')})
+                self.assertIsNone(source.ram_reports)
+
+    def test_no_arbitrary_or_relative_config(self):
+        for args in ([], ['--config'], ['--config', 'config.json'], ['--config', 'server.conf']):
+            self.assertIsNone(top.poly_run_log(args))
+
+
+class Basalt(unittest.TestCase):
+    """Reduced Basalt 0.9.0 telemetry. No model, network or local configuration is required."""
+    def setUp(self):
+        self.source = top.LlamaCppSource('http://127.0.0.1:18216', 0.5, None, lambda *args: None)
+        self.record = dict(time=100.25, slot=0, id='r_0001', prompt_tokens=750, reused=600, output_tokens=99,
+                           prompt_ms=500, decode_tok_s=49.5, ttft_s=0.62, duration_s=2.5, finish='stop')
+
+    def slot(self, **changes):
+        row = dict(id=0, n_ctx=131072, is_processing=True, state='decoding', generated=60, ctx_used=810,
+                   started=100.25, prompt_tokens=750, prefill_done=750, reused=600, tok_s=44.2, ttft_s=0.62)
+        return dict(row, **changes)
+
+    def poll(self, now, slots, records=(), source=None):
+        source = source or self.source
+        raw = dict(slots=(200, slots, None), metrics=(200, None, None), request_rows=records,
+                   props=(200, dict(build_info='basalt 0.9.0', model_alias='test', total_slots=len(slots)), None))
+        source.ingest(now, raw)
+        return source.view(now)
+
+    def test_windows_discovery_uses_the_child_only_for_a_python_listener(self):
+        table = {10: (1, 'python.exe'), 11: (10, 'basalt.exe'), 20: (1, 'pythonw.exe'),
+                 21: (20, 'basalt-helper.exe'), 30: (1, 'other.exe'), 31: (30, 'basalt.exe')}
+        owners = top.strata_engines({10, 20, 30}, table)
+        self.assertEqual(owners, {10: (11, 'basalt.exe')})
+        monitor = top.Monitor(top.parse_options(['--no-gpu', '--no-ollama', '--llamacpp-url', 'http://127.0.0.1:1']))
+        source, = monitor.discover(0, {18216: 10, 8080: 20}, {10: 'python.exe', 20: 'pythonw.exe'}, owners)
+        monitor.apply_ports(1, {18216: 10}, lambda pid: dict(pid=pid, name=table[pid][1]), owners)
+        self.assertEqual(monitor.processes[18216]['pid'], 11)
+        self.poll(2, [self.slot()], source=source)
+        frame = plain(top.render(monitor.snapshot(2), 120, 30))
+        self.assertIn('Basalt 127.0.0.1:18216', frame)
+        self.assertIn('44.2', frame)
+
+    def test_early_and_cached_prefill_then_decode(self):
+        slot = self.slot(state='prefill', generated=0, prefill_done=None, reused=None, tok_s=0, ttft_s=None)
+        first = self.poll(1, [slot])['slots'][0]
+        self.assertEqual((first['phase'], first['processed'], first['cached']), ('prefill', None, None))
+        self.assertIsNone(first['prefill_rate'])
+        mid = self.poll(2, [dict(slot, prefill_done=700, reused=600)])['slots'][0]
+        self.assertEqual((mid['processed'], mid['new_total']), (100, 150))
+        view = self.poll(3, [self.slot()])
+        self.assertEqual((view['engine'], view['engine_version']), ('Basalt', '0.9.0'))
+        live = view['slots'][0]
+        self.assertEqual(live['task'], first['task'])
+        self.assertEqual((live['input'], live['cached'], live['decoded'], live['occupancy']), (750, 600, 60, 810))
+        self.assertEqual((live['phase'], live['decode_rate'], live['ttft'], live['ttft_exact']), ('decode', 44.2, 0.62, True))
+
+    def test_racing_polls_and_reused_request_ids(self):
+        self.poll(1, [self.slot()], [self.record])
+        self.assertFalse(self.source.history)
+        next_slot = self.slot(started=110.25)
+        view = self.poll(2, [next_slot], [self.record])
+        self.assertEqual(len(view['history']), 1)
+        row = view['history'][0]
+        self.assertEqual((row['new'], row['prefill_rate'], row['decode_rate'], row['engine_first_token_s']),
+                         (150, 300, 49.5, 0.62))
+        self.assertNotEqual(row['task'], view['slots'][0]['task'])
+        idle = dict(id=0, is_processing=False, state='idle', ctx_used=849)
+        records = [dict(self.record, time=110.25, finish='cancel', output_tokens=7), self.record]
+        for now in (3, 4):
+            view = self.poll(now, [idle], records)
+            self.assertEqual([(r['status'], r['output']) for r in view['history']], [('cancelled', 7), ('done', 99)])
+            self.assertEqual(view['slots'][0]['phase'], 'idle')
+        self.source.on_process_change(5, 10, 20)
+        view = self.poll(6, [idle], [dict(self.record, time=140.25)])
+        self.assertEqual(len({r['task'] for r in view['history']}), 3)
+
+    def test_slots_are_independent_and_missing_cache_is_unknown(self):
+        view = self.poll(1, [self.slot(id=0), self.slot(id=1, tok_s=None)],
+                         [dict(self.record, time=90.25, reused=None)])
+        self.assertEqual([s['decode_rate'] for s in view['slots']], [44.2, None])
+        self.assertIsNone(view['history'][0]['new'])
+        self.assertIsNone(view['history'][0]['prefill_rate'])
+
+    def test_last_request_telemetry_is_distinct_from_expert_residency(self):
+        idle = [dict(id=0, is_processing=False)]
+        empty = self.poll(0, idle)
+        self.assertIn('expert hits —', top.basalt_line(empty['basalt'], 120))
+        record = dict(self.record, hit_rate=0.542, pcie_share=0, ssd_share=None, drafts_accepted=32, drafts_offered=45)
+        view = self.poll(1, idle, [record])
+        text = top.basalt_line(view['basalt'], 120)
+        for item in ('54.2%', 'PCIe 0.0%', 'SSD —', 'drafts 32/45 accepted'):
+            self.assertIn(item, text)
+        self.source.on_process_change(2, 10, 20)
+        self.assertEqual(self.poll(3, idle)['basalt'], {})
+
+    def test_health_identification_and_metrics_failure_leave_slots_live(self):
+        raw = dict(health_info=dict(service='basalt'), slots=(200, [self.slot()], None),
+                   metrics=(503, None, 'unavailable'))
+        self.source.ingest(1, raw)
+        view = self.source.view(1)
+        self.assertEqual(view['engine'], 'Basalt')
+        self.assertEqual(view['slots'][0]['decode_rate'], 44.2)
+        self.assertFalse(view['history'])
+
+    def test_fetch_keeps_only_request_figures_and_uses_the_metrics_interval(self):
+        calls = []
+        def get(path, timeout):
+            calls.append(path)
+            data = {'/slots': [self.slot()], '/props': dict(build_info='basalt 0.9.0'),
+                    '/metrics': dict(requests=[dict(self.record, note='private')], conversation=['private'])}
+            return 200, json.dumps(data[path]).encode(), None
+        self.source.client.get = get
+        raw = self.source.fetch(1)
+        self.assertNotIn('private', str(raw))
+        self.source.ingest(1, raw)
+        self.source.fetch(1.5)
+        self.assertEqual(calls.count('/metrics'), 1)
+        self.assertEqual(calls.count('/slots'), 2)
 
 
 class PolyStrata(unittest.TestCase):
@@ -1683,6 +1954,53 @@ class Headline(unittest.TestCase):
         self.assertIn('(34.8)', text)
         prefill_row = next(line for line in text.split('\n') if ' prefill ' in line and 'tok/s' in line)
         self.assertIn('last done 340.0', prefill_row)
+
+
+class NvmlSample(unittest.TestCase):
+    """The NVML reader against a stand-in library: what one sample holds and how many calls it takes."""
+
+    class Library:
+        def __init__(self):
+            self.calls = []
+
+        def nvmlDeviceGetMemoryInfo(self, handle, memory):
+            self.calls.append('memory')
+            memory._obj.total, memory._obj.used = 8 * top.GIB, 7 * top.GIB
+            return 0
+
+        def nvmlDeviceGetUtilizationRates(self, handle, utilization):
+            self.calls.append('utilization')
+            utilization._obj.gpu, utilization._obj.memory = 71, 48
+            return 0
+
+        def reasons(self, handle, mask):
+            self.calls.append('reasons')
+            mask._obj.value = 0x4
+            return 0
+
+        def __getattr__(self, name):                    # the readings that return one unsigned number
+            values = dict(nvmlDeviceGetPowerUsage=63700, nvmlDeviceGetEnforcedPowerLimit=75000,
+                          nvmlDeviceGetTemperature=66, nvmlDeviceGetClockInfo=2400)
+            if name not in values:
+                raise AttributeError(name)
+
+            def call(handle, *args):
+                self.calls.append(name)
+                args[-1]._obj.value = values[name]
+                return 0
+            return call
+
+    def test_a_sample_keeps_nvml_memory_share_without_another_call(self):
+        nvml = top.Nvml.__new__(top.Nvml)
+        nvml.lib = self.Library()
+        nvml.handles, nvml.names, nvml.slowdown, nvml.limits = [object()], ['NVIDIA test GPU'], [102], [(87, 89)]
+        nvml.reasons = nvml.lib.reasons
+        sample, = nvml.sample()
+        self.assertEqual((sample['util'], sample['mem_busy'], sample['power'], sample['throttle']),
+                         (71, 48, 63.7, ['power cap']))
+        self.assertEqual(sorted(nvml.lib.calls), sorted(
+            ['memory', 'utilization', 'reasons', 'nvmlDeviceGetPowerUsage', 'nvmlDeviceGetEnforcedPowerLimit',
+             'nvmlDeviceGetTemperature', 'nvmlDeviceGetClockInfo']))            # each reading once per sample
 
 
 if __name__ == '__main__':

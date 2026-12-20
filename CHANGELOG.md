@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.8.0 — 2026-12-20
+
+Added
+
+- [Passive hybrid monitoring](docs/host-overview.md#hybrid-operation-optional) for compatible
+  Swift/Glimmer gateways. Follow queue waits, specialist loads, inference, process exit,
+  Swift freeze and recovery, rejected jobs, available RAM, swap and pressure. Press `h` for
+  gateway jobs and `e` for Gufo completions. `--hybrid-only` disables API traffic throughout
+  the monitor. Windows users can also run `inferdeck-hybrid.cmd`.
+- The gateway history distinguishes live prefix reuse, restores from RAM or SSD and fresh
+  prefill when the engine records the evidence. An optional `hybrid_history` directory
+  supplies results from an earlier run.
+- Linux hosts retain recent completions from retired listeners. Gufo journal records arrive
+  independently of slot polling and replayed records are deduplicated.
+- On supported AMD APUs, the Linux host overview shows memory bandwidth, bytes read per
+  token, clock speeds and the share of time spent at a power or thermal limit. The optional
+  `dram_log` records gaps and recoveries on the computer running InferDeck.
+- The NVIDIA power reading includes the enforced limit when NVML reports it.
+- Windows recognises Basalt behind a Python listener and can show PolyStrata host memory
+  notices. Repeated notices share one informational event.
+
+Changed
+
+- The host grid aligns bandwidth, limits, GPU activity and token rates on a common time
+  axis. Missing rates and gaps in sensor data are marked as unknown.
+- A `hybrid` inventory entry uses the gateway and engine logs. Existing development
+  inventories can keep their three ports. Configured endpoints and client checks on that
+  host stay disabled. The passive view separates slot capacities from admitted jobs.
+- The distribution omits the old demonstration video. The README uses the built-in demo.
+
+Fixed
+
+- A profile switch requires a new event while the switcher holds its lock. An old event
+  cannot trigger a change in another profile group.
+- Failed slot reads clear busy counts and rates. The first valid sample after a task
+  number reset survives. A Gufo journal follower can reattach after a listener returns.
+- Explicit Linux URLs stay visible with discovery disabled or unavailable. A matching
+  discovered listener and a direct URL share a collector. Direct URLs retain proxy paths.
+- Direct server URLs and the capture utility reject unsupported schemes before connecting.
+  An unrelated web page or HTTP 404 alone no longer identifies a llama.cpp server.
+- Linux probes honour `--no-ollama`, `--no-gpu`, `--no-cpu-sensors` and `--no-server-log`.
+  Missing or inaccessible Podman no longer interrupts Gufo API samples.
+- The detail header keeps its keyboard hints at 80 columns.
+
+See [Known limitations](docs/reference.md#known-limitations) for the remaining display,
+discovery and attribution limits.
+
 ## 0.7.0 — 2026-12-14
 
 Added

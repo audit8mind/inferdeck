@@ -1,0 +1,13 @@
+{
+  "hosts": [
+    {
+      "name": "GATEWAY",
+      "ssh": "gateway-box",
+      "hybrid": {
+        "primary": 8081,
+        "specialist": 8082,
+        "gateway": 8080
+      }
+    }
+  ]
+}

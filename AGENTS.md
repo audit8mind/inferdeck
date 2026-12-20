@@ -19,6 +19,14 @@ servers, files and system counters.
 - Do not start the interactive screen in your own shell: it runs until someone presses `q`. Use `--once`,
   which prints one frame and exits. The user starts the interactive screen.
 
+### Passive monitoring
+
+For a server where a GET could wake a model or reset its idle timer, skip the ordinary discovery
+steps below. With a compatible gateway, use [the passive setup](docs/host-overview.md#hybrid-operation-optional)
+and the user's SSH alias and ports. Verify with `python inferdeck.py --hybrid-only --once --collect 6`
+(`python3` on Linux). Keep this flag for the interactive command. If the logs cannot be read, report
+the missing readings and leave the server alone.
+
 ### Steps
 
 1. Check Python: `python3 --version` on Linux, `python --version` on Windows. InferDeck needs 3.12 or later.
@@ -42,12 +50,10 @@ servers, files and system counters.
    - Do not judge a listener by its process name alone. A port owned by `ssh` or a proxy can forward to an
      inference server on another computer: ask it with GET `/health`, `/props` or `/v1/models` before you
      rule it out. If it answers like a server, treat it as one.
-   - Windows: a llama.cpp-style server (it answers `/props` or `/slots`) on another address is added with
-     `--llamacpp-url http://127.0.0.1:PORT`, Ollama on another address with `--ollama-url`. Print the frame
-     again with that option.
-   - Linux: the overview of the computer itself lists what discovery finds: `llama-server`, Gufo, Ollama and
-     NInfer processes with a listener the current user can see. This version has no option that adds another
-     server to this overview. Report that as a limit; do not work around it.
+   - On Windows and Linux, use `--llamacpp-url http://127.0.0.1:PORT` for a llama.cpp-style server
+     or `--ollama-url` for Ollama. Include any HTTP proxy path. Direct HTTPS URLs are unsupported.
+     `--no-discover` keeps explicit and default URLs. Add `--no-ollama` to skip Ollama.
+     Print the frame again. `unrecognized API` means the replies did not identify a compatible server.
    - No server running at all: `--demo --once --width 120 --height 30` shows that InferDeck itself works.
 6. Other computers appear in the same screen over SSH. Set this up only when the user asks for it, and follow
    [docs/host-overview.md](docs/host-overview.md): it needs an SSH alias that answers without a prompt, and an
@@ -68,4 +74,6 @@ servers, files and system counters.
 - Read "Guiding principle: a calm instrument" in [DESIGN.md](DESIGN.md) before changing the screen: rows keep
   their place, nothing appears or disappears with the data, a missing reading is `—` and never a zero.
 - InferDeck must stay read-only towards the servers and free of dependencies outside the standard library.
+  The one file it writes is optional and on the computer it runs on: the outage log a host's `dram_log` key
+  names (docs/host-overview.md).
 - Record a user-visible change in [CHANGELOG.md](CHANGELOG.md).

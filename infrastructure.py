@@ -28,12 +28,19 @@ PROCESS_ROWS = 2                # GPU process rows per host that reports process
 CLIENT_INTERVAL = 5             # seconds between two checks of an endpoint's client URL from this computer
 CLIENT_TIMEOUT = 4              # Windows retries a refused loopback connection for about two seconds
 BOUNDARY_KEEP = 3               # server changes remembered per endpoint for the recent table
+PER_TOKEN_WINDOW = 5            # seconds of uninterrupted decode behind the bytes-per-token figure
+READING_FRESH = 2.5             # seconds after which a one-second reading no longer stands for now
 
 
 def slot_rates(host):
     """Summed live decode and prefill rates of the host's busy slots. (None, None) when no endpoint reports
-    slots, or only slot rows without a reading, so a host without slot data draws gaps rather than an idle zero."""
+    slots, or only slot rows without a reading, so a host without slot data draws gaps rather than an idle zero.
+
+    A sum is also None while a slot is in that phase without a rate: a request that has just started to decode has
+    emitted too few tokens for one, and its tokens are not zero. The sum of the other slots would be too low, so
+    the second is unknown rather than a part of the truth."""
     decode = prefill = None
+    unknown = set()
     for ep in host.get('endpoints', []):
         for slot in ep.get('slots') or []:
             phase = slot.get('activity') or slot.get('phase')
@@ -44,10 +51,13 @@ def slot_rates(host):
                 decode = prefill = 0.0
             if not observed:
                 continue
-            if phase == 'decode' and slot.get('decode_rate') is not None:
-                decode += slot['decode_rate']
-            elif phase == 'prefill' and slot.get('prefill_rate') is not None:
-                prefill += slot['prefill_rate']
+            if phase in ('decode', 'prefill'):
+                if slot.get(phase + '_rate') is None:
+                    unknown.add(phase)
+                elif phase == 'decode':
+                    decode += slot['decode_rate']
+                else:
+                    prefill += slot['prefill_rate']
         outside = ep.get('outside')
         if outside and outside.get('rate') is not None:
             # A Strata request served outside its slots: the slots read idle, the engine is not.
@@ -56,7 +66,60 @@ def slot_rates(host):
                 prefill += outside['rate']
             else:
                 decode += outside['rate']
-    return decode, prefill
+    return (None if 'decode' in unknown else decode), (None if 'prefill' in unknown else prefill)
+
+
+def slot_activity(host):
+    """How many of the host's slots decode, prefill or are busy in a phase not known (`other`) right now, summed
+    over its endpoints; None when no endpoint reports slots."""
+    counts = None
+    for ep in host.get('endpoints', []):
+        for slot in ep.get('slots') or []:
+            phase = slot.get('activity') or slot.get('phase')
+            observed = slot.get('observed', slot.get('running'))
+            if observed is None or phase in ('offline', 'no data'):
+                continue
+            counts = counts or dict(decode=0, prefill=0, other=0)
+            if observed:
+                counts[phase if phase in ('decode', 'prefill') else 'other'] += 1
+        outside = ep.get('outside')
+        if outside and outside.get('rate') is not None:
+            counts = counts or dict(decode=0, prefill=0, other=0)
+            counts['prefill' if outside['phase'] == 'prefill' else 'decode'] += 1
+    return counts
+
+
+def bytes_per_token(series, window=PER_TOKEN_WINDOW):
+    """Gigabytes the whole host read from memory per emitted token over the last `window` seconds, and how far the
+    figure can be read: dict(value, decoding, why, window).
+
+    The bandwidth is the host's, the tokens are those of all decoding requests together. So the figure exists only
+    while that pairing holds for every second of the window: at least one request decodes, none prefills or is in
+    an unknown phase (their reads would be counted as decode's), no second GPU process works, the bandwidth is
+    known. Otherwise `value` is None and `why` names the first reason; `why` is None when nothing decodes (there is
+    nothing to relate). `decoding` is the (fewest, most) requests decoding in the window: with more than one the
+    figure is per token of all of them, lower than one request's because they share each pass over the weights.
+    `window` is the number of seconds behind the figure. The overview names it beside the figure, because the values
+    in its `now` column are the last second's and their quotient is another number."""
+    rows = {key: list(series.get(key) or [])[-window:]
+            for key in ('mem', 'decode', 'decoding', 'prefilling', 'unclear', 'gpu_active')}
+    nothing = dict(value=None, decoding=None, why=None, window=window)
+    if min(len(values) for values in rows.values()) < window or not all(rows['decoding']):
+        return nothing
+    result = dict(value=None, decoding=(min(rows['decoding']), max(rows['decoding'])), why=None, window=window)
+    if any(rows['prefilling']):
+        result['why'] = 'prefill'
+    elif any(rows['unclear']):
+        result['why'] = 'other request'
+    elif any(count is None for count in rows['gpu_active']):
+        result['why'] = 'no process list'
+    elif any(count > 1 for count in rows['gpu_active']):
+        result['why'] = 'other GPU work'
+    elif any(value is None for value in rows['mem']):
+        result['why'] = 'bandwidth unknown'
+    elif all(rows['decode']):                       # a rate for every second; a slot that just started has none yet
+        result['value'] = sum(rows['mem']) / sum(rows['decode'])
+    return result
 
 
 class HostTrends:
@@ -70,6 +133,44 @@ class HostTrends:
     def clear(self):
         self.series, self.lows, self.last, self.thermals, self.gpus = {}, {}, {}, {}, {}
         self.processes, self.more = {}, {}
+        self.flows, self.mem_peaks = set(), {}
+        self.power_limits = {}          # per host: the GPUs that have reported an enforced power limit
+        self.clocks = {}                # per host: the APU clocks beside the GPU's that it has reported
+
+    def flow(self, host, second):
+        """What an AMD APU reports about memory traffic and limits right now, or None for a host that never has.
+
+        The source is the probe's `apu` reading: the DRAM read bandwidth of the whole SoC in GB/s and the share of
+        the last second the SoC spent at a firmware power or temperature limit. Other hosts get no such rows; why
+        an NVML host has none is in `flow_rows` in inferdeck.py.
+        Once a host has reported a reading, its rows stay; a reading older than `READING_FRESH` is not passed on
+        as now."""
+        name = host['name']
+        age = host.get('second_age')
+        apu = second.get('apu') if second and age is not None and age <= READING_FRESH else None
+        if apu is not None or host.get('apu_seen'):
+            self.flows.add(name)
+        if name not in self.flows:
+            return None
+        # The memory and the fabric clock stand beside the GPU's clock once the host has reported them, and keep
+        # that place while a reading is missing. A table that never fills them (0 MHz is no clock) shows neither.
+        clocks = self.clocks.setdefault(name, [])
+        clocks += [key for key in ('uclk_mhz', 'fclk_mhz') if apu and apu.get(key) and key not in clocks]
+        flow = dict(mem=None, write=None, state='no reading', gap=None, limit=None, limit_by=None, watts=None,
+                    clock=None, memory_clock=None, fabric_clock=None, clocks_seen=tuple(clocks),
+                    ceiling=host.get('dram_ceiling'))
+        if apu is not None:
+            limits = apu.get('limits')
+            flow.update(mem=None if apu.get('read') is None else apu['read'] / 1000,
+                        write=None if apu.get('write') is None else apu['write'] / 1000,
+                        state=apu.get('state') or 'no reading', gap=apu.get('gap'), watts=apu.get('watts'),
+                        clock=apu.get('gfx_mhz'), memory_clock=apu.get('uclk_mhz') or None,
+                        fabric_clock=apu.get('fclk_mhz') or None)
+            # The largest share counts and names the limit. A counter that could not be read leaves it unknown.
+            if limits and all(share is not None for share in limits.values()):
+                largest, flow['limit'] = max(limits.items(), key=lambda item: item[1])
+                flow['limit_by'] = largest if flow['limit'] else None
+        return flow
 
     def track_processes(self, name, current, now):
         """Fixed rows of active GPU processes: a process keeps its row while it runs; once its PID has ended the
@@ -100,21 +201,46 @@ class HostTrends:
             decode, prefill = slot_rates(host)
             series = self.series.setdefault(name, {key: collections.deque(maxlen=self.length)
                                                    for key in ('util', 'cpu', 'decode', 'prefill', 'io_stall',
-                                                               'read_bps', 'write_bps')})
+                                                               'read_bps', 'write_bps', 'mem', 'limit', 'limit_by',
+                                                               'decoding', 'prefilling', 'unclear',
+                                                               'gpu_active', 'available', 'swap_free', 'psi_full')})
             cpu = hw.get('cpu')
             second = host.get('second')
             if second:                  # the probe's one-second readings, when fresh, over the 3-s hardware sample
                 cpu = second.get('cpu')
-                util = (second.get('gpu_util') or [None])[0] if gpus else None
+                if second.get('gpu_util'):
+                    util = second['gpu_util'][0] if gpus else None
             storage = host.get('storage') or {}
             # The engine's stall share when its cgroup is readable, else the host's (the row names which one).
             stall = storage.get('engine_stall') if storage.get('engine') else storage.get('host_stall')
+            flow = self.flow(host, second)
+            activity = slot_activity(host) or {}
+            trace = (host.get('hybrid') or {}).get('live') or {}
+            memory = trace.get('memory') or {}
+            processes = hw.get('gpu_processes')
+            active = None if processes is None else sum(p.get('activity') == 'active' for p in processes)
             if now - self.last.get(name, float('-inf')) >= 1:
                 self.last[name] = now
                 for key, value in (('util', util), ('cpu', cpu), ('decode', decode), ('prefill', prefill),
                                    ('io_stall', stall), ('read_bps', storage.get('read_bps')),
-                                   ('write_bps', storage.get('write_bps'))):
+                                   ('write_bps', storage.get('write_bps')),
+                                   ('mem', flow and flow['mem']), ('limit', flow and flow['limit']),
+                                   ('limit_by', flow and flow['limit_by']),
+                                   ('decoding', activity.get('decode')), ('prefilling', activity.get('prefill')),
+                                   ('unclear', activity.get('other')), ('gpu_active', active),
+                                   ('available', memory.get('MemAvailable')), ('swap_free', memory.get('SwapFree')),
+                                   ('psi_full', (trace.get('change') or {}).get('full_pct'))):
                     series[key].append(value)
+            if flow:
+                flow['per_token'] = bytes_per_token(series)
+                known = [value for value in series['mem'] if value is not None]
+                self.mem_peaks[name] = max([self.mem_peaks.get(name, 0.0)] + known)
+                flow['peak'] = self.mem_peaks[name]
+                host['flow'] = flow
+            # The RAM bar and its minimum must refer to the same tick as the available-memory graph.
+            if (host.get('hybrid') or {}).get('passive'):
+                reading = series['available'][-1] if series['available'] else None
+                host['hardware'] = hw = dict(hw, ram_available=reading * 2**20 if reading is not None else None)
             ram = hw.get('ram_available')
             low = self.lows.get(name)
             if ram is not None and (low is None or ram < low[0]):
@@ -132,6 +258,11 @@ class HostTrends:
                 self.gpus[name] = [dict(name=g.get('name'), device=g.get('device'), **({'gtt_total': None} if 'gtt_total' in g else {}))
                                    for g in gpus]
             host['gpus_seen'] = list(self.gpus.get(name) or [])
+            # An NVML GPU reports the power limit its driver enforces. Once it has, the limit keeps its place beside
+            # the draw in the GPU row and reads — while a reading is missing.
+            limits = self.power_limits.setdefault(name, set())
+            limits.update(index for index, g in enumerate(gpus) if g.get('power_limit'))
+            host['power_limit_seen'] = sorted(limits)
             if 'gpu_processes' in hw or name in self.processes:      # Linux hosts report their GPU processes
                 self.track_processes(name, hw.get('gpu_processes'), now)
                 host['process_rows'] = list(self.processes[name])
@@ -161,6 +292,31 @@ def inventory(path):
         for key in ('profile_lock', 'profile_log'):
             if key in host and not isinstance(host[key], str):
                 raise ValueError(f'{key} must be a path')
+        if 'hybrid' in host:
+            ports = host['hybrid']
+            if (not isinstance(ports, dict) or set(ports) != {'primary', 'specialist', 'gateway'}
+                    or not all(type(p) is int and 0 < p < 65536 for p in ports.values())
+                    or len(set(ports.values())) != 3):
+                raise ValueError('hybrid needs distinct primary, specialist and gateway ports')
+        if 'hybrid_history' in host:
+            path_on_host = host['hybrid_history']
+            if (not host.get('hybrid') or not isinstance(path_on_host, str) or not path_on_host.startswith('/')
+                    or '..' in path_on_host.split('/') or not path_on_host.isprintable()):
+                raise ValueError('hybrid_history needs a hybrid host and an absolute run directory on it')
+        ceiling = host.get('dram_ceiling')
+        if ceiling is not None and (type(ceiling) not in (int, float) or not 0 < ceiling < 100000):
+            raise ValueError('dram_ceiling must be the measured memory bandwidth in GB/s')
+        log = host.get('dram_log')
+        if log is not None:
+            # The file a host's DRAM outages are kept in. A relative path stands beside the inventory. The folder
+            # must exist: a log that cannot be written would lose what it is there to keep, without a sign.
+            if not isinstance(log, str) or not log.strip():
+                raise ValueError('dram_log must be a file path')
+            target = Path(os.path.expanduser(log))
+            target = target if target.is_absolute() else Path(path).resolve().parent / target
+            if not target.parent.is_dir() or target.is_dir():
+                raise ValueError(f'dram_log: {target.parent} must be an existing folder and {target.name} a file')
+            host['dram_log'] = str(target)
         led_ports = host.get('led_ports')
         if led_ports is not None and (not isinstance(led_ports, list)
                                       or not all(type(p) is int and 0 < p < 65536 for p in led_ports)):
@@ -244,7 +400,8 @@ def check_client(url, adapter, timeout=CLIENT_TIMEOUT):
         with opener.open(request, timeout=timeout) as response:
             code = response.status
     except urllib.error.HTTPError as error:
-        code = error.code
+        with error:
+            code = error.code
     except (urllib.error.URLError, OSError, ValueError) as error:
         return dict(ok=False, code=None, ms=None, text=failure_text(error, timeout))
     return dict(ok=code < 500, code=code, ms=round(1000 * (time.monotonic() - start)), text=None)
@@ -339,16 +496,21 @@ def direct_endpoint(server, processes):
     elif state == 'online':
         state = 'API online · ' + (server.get('slots_status') or 'slots unavailable')
     engine = server.get('engine') or server['kind']
+    if state == 'unrecognized API':
+        engine = 'HTTP'
     owner = processes.get(server['port'], {}) if server['local_machine'] else {}
     if engine == 'Strata' and str(owner.get('name') or '').lower().startswith('strata-poly'):
         engine = 'PolyStrata'
     models = [server['model']] if server.get('model') else [m['name'] for m in server.get('models', []) if m.get('name')]
     if age is not None and not fresh:
         models = []
+    address = server['label'] if not server['local_machine'] or '/' in server['label'] else None
     return dict(name=server['label'], port=server['port'], adapter=engine, models=models, state=state, age=age,
+                address=address, embedding=bool(server.get('embedding')),
                 model_file=server.get('model_file'),         # kept while stale: the Weights row stays
                 slots=slots, rates=server.get('recent_rates', {}) if fresh and server.get('metrics_status') == 'ok' else {},
-                history=server.get('history', []), kv_pool=server.get('kv_pool') if fresh else None)
+                history=server.get('history', []), kv_pool=server.get('kv_pool') if fresh else None,
+                ram_reports=server.get('ram_reports') if fresh else None)
 
 
 def direct_hosts(name, snap):
@@ -404,6 +566,17 @@ class RemoteEndpoint:
         self.boundaries = []        # newest first: when another process took the port, and which engine it replaced
         self.strata = False         # the server has shown Strata's live block once; its "outside slots" row stays
 
+    def completed(self, records, instance, now):
+        """A completion never refreshes API health, slots or the hardware sample."""
+        rows = {r.get('identity', ('previous', i)): r for i, r in enumerate(self.journal or [])}
+        for record in records:
+            if not isinstance(record, dict) or not record.get('completed') or not record.get('request'):
+                continue
+            key = (instance, record['request'], record['completed'])
+            if key not in rows:
+                rows[key] = dict(journal_row(record, now), identity=key)
+        self.journal = sorted(rows.values(), key=lambda r: r['end'], reverse=True)[:RECENT_KEEP]
+
     def ingest(self, now, data):
         slots = isinstance(data.get('slots'), list)
         log_id = data.get('log_id')
@@ -433,8 +606,7 @@ class RemoteEndpoint:
             self.strata = True
         if isinstance(data.get('journal'), list):
             # The engine's own record replaces the poll-derived rows: exact counts, rates and cancellations.
-            rows = [journal_row(r, now) for r in data['journal'] if isinstance(r, dict) and r.get('completed')]
-            self.journal = (sorted(rows, key=lambda r: r['end'], reverse=True) + (self.journal or []))[:RECENT_KEEP]
+            self.completed(data['journal'], self.instance, now)
         if isinstance(data.get('strata_requests'), list):
             # Strata reports its last requests on every poll: merge by request id, newest first.
             rows = {r['task']: r for r in self.journal or []}
@@ -460,6 +632,7 @@ class RemoteEndpoint:
             self.recent = list(self.source.history)
         if data.get('key_error') or any(data.get(k) in (401, 403) for k in ('model_status','health_status','slots_status','metrics_status')):
             self.recent, self.carried = [], []
+            self.journal = None
             self.slots_at, self.last_slots = None, None          # nothing from before is shown after a refusal
 
     def view(self, now, connected):
@@ -479,12 +652,10 @@ class RemoteEndpoint:
                       kv_pool=self.data.get('kv_pool') if fresh and self.data.get('health') == 'ok' else None,
                       history=self.journal if self.journal is not None else
                       [r for r in self.recent + self.carried if r.get('end') is not None])
-        # A single /slots read that fails (a busy server can miss the 3 s timeout) keeps the last slot rows for up
-        # to STALE_SECONDS, so the block does not collapse and reappear; the state line names the gap.
-        recent_slots = self.slots_at is not None and 0 <= now - self.slots_at <= STALE_SECONDS
-        if fresh and (isinstance(self.data.get('slots'), list) or recent_slots):
+        # Preserve slot positions during gaps, never the last busy count or decode rate.
+        if fresh and isinstance(self.data.get('slots'), list) and state.startswith('ready'):
             view = self.source.view(now)
-            current = self.data['slots'] if isinstance(self.data.get('slots'), list) else self.last_slots
+            current = self.data['slots']
             observed = {s['id']: s.get('is_processing') for s in current}
             result['slots'] = [dict(s, phase=s['activity'], observed=observed.get(s['id'])) for s in view['slots']]
             live = self.data.get('strata_live')
@@ -518,7 +689,7 @@ class RemoteEndpoint:
             phase = 'offline' if self.gone or state in ('API unreachable', 'stale') else 'no data'
             result['slots'] = [dict(id=s['id'], n_ctx=s.get('n_ctx'), occupancy=None, observed=None, running=None,
                                     phase=phase, activity=phase) for s in self.last_slots]
-        live = self.data.get('strata_live') if fresh else None
+        live = self.data.get('strata_live') if fresh and state.startswith('ready') else None
         if live and live.get('running') and live.get('outside_slots'):
             # Strata can serve a request outside its slots (no slot id): /slots then reads idle while the engine works.
             reading = live.get('state') == 'reading'
@@ -568,18 +739,147 @@ def end_probe(process, local=False):
             pass
 
 
+class DramOutages:
+    """Keeps a host's DRAM outages in a file, when the inventory names one for the host (`dram_log`).
+
+    An outage is the time in which an AMD APU's memory bandwidth is unknown after it had been known: a reading came
+    late or failed, or the readings did not fit. The overview shows that state for as long as it lasts; this writes
+    it down once. Two lines are appended per outage and none in between: one when it begins (the time, why, how long
+    the host went without a reading, the last known bandwidth and its age, the GPU's load of that second), and one
+    when the bandwidth is known again (how long that took) or when the probe that lost it has ended.
+
+    Every value is one the overview already has; nothing is read for the log. The probe reports once per second and
+    the times are this computer's, so they are exact to about a second. Without a file nothing is kept, and a file
+    that cannot be written does not disturb the overview (`failed` counts the lines lost)."""
+
+    WHY = {'gap': 'late reading', 'inconsistent': 'readings do not fit', 'no reading': 'no reading'}
+
+    def __init__(self, host, path=None):
+        self.host, self.path = host, path
+        self.last = None            # (wall time, MB/s) of the last known read bandwidth
+        self.lost = None            # wall time at which the open outage began
+        self.failed = 0
+
+    @staticmethod
+    def stamp(wall):
+        """Local time with its offset from UTC, to the second."""
+        utc = datetime.datetime.fromtimestamp(wall, datetime.timezone.utc)
+        return utc.astimezone().isoformat(timespec='seconds')
+
+    def note(self, apu, gpu_util, wall):
+        """One of the probe's one-second readings at `wall`. Returns the lines to append: none in almost every
+        second, one when an outage begins or ends."""
+        if not self.path or not apu:
+            return []
+        state, read = apu.get('state'), apu.get('read')
+        if state == 'ok' and read is not None:
+            lines = self.close('resumed', wall)
+            self.last = (wall, read)
+            return lines
+        if state == 'zero point':
+            # No idle second seen yet: a probe that has just started. What the one before knew does not carry over.
+            lines = self.close('ended', wall, how='probe started anew')
+            self.last = None
+            return lines
+        if self.lost is None and self.last is not None and state in self.WHY:
+            self.lost = wall
+            gap = apu.get('gap')
+            why = 'failed reading' if state == 'gap' and gap is None else self.WHY[state]
+            return [dict(event='lost', host=self.host, at=self.stamp(wall), why=why, gap_s=gap,
+                         last_read_gbs=round(self.last[1] / 1000, 1), last_read_age_s=round(wall - self.last[0], 1),
+                         gpu_util=gpu_util)]
+        return []
+
+    def close(self, event, wall, **more):
+        """The closing line of the open outage, if there is one."""
+        if self.lost is None:
+            return []
+        lost, self.lost = self.lost, None
+        return [dict(event=event, host=self.host, at=self.stamp(wall), lost_at=self.stamp(lost),
+                     after_s=round(wall - lost, 1), **more)]
+
+    def write(self, lines):
+        if not lines or not self.path:
+            return
+        try:
+            with open(self.path, 'a', encoding='utf-8', newline='\n') as handle:
+                handle.write(''.join(json.dumps(line, ensure_ascii=False) + '\n' for line in lines))
+        except OSError:
+            self.failed += len(lines)
+
+
+class HybridHistory:
+    """A run is identified by the gateway listening timestamp. Reconnects replay the same jobs."""
+    def __init__(self):
+        self.rows = {}
+        self.caps = []
+        self.unmatched = {}
+        self.archive_missing = False
+        self.reset()
+
+    def reset(self):
+        self.live = self.at = None
+
+    def sample(self, packet, now):
+        self.live, self.at = packet, now
+        if not packet:
+            return
+        self.caps = packet['caps']
+        if packet.get('retired'):
+            self.merge(packet['retired'])
+        if 'rows' in packet:
+            self.merge(packet)
+
+    def merge(self, packet):
+        self.unmatched[packet['run']] = packet['unmatched']
+        for row in packet['rows']:
+            key = packet['run'], row['id']
+            old = self.rows.get(key, {})
+            updated = dict(row, run=packet['run'])
+            # A reconnect may see only the tail of a rotated memory or engine log.
+            if old.get('low') is not None:
+                updated['low'] = min(old['low'], updated.get('low', old['low']))
+            if old.get('memory', {}).get('seconds', 0) > row.get('memory', {}).get('seconds', 0):
+                updated['memory'] = old['memory']
+            if row['kind'] == 'glimmer' and 'engine' in old and 'engine' not in row:
+                updated['engine'] = old['engine']
+            self.rows[key] = updated
+        ordered = sorted(self.rows.items(), key=lambda pair: -pair[1]['ended'])
+        self.rows = dict(ordered[:256])
+        self.rows.update([pair for pair in ordered if pair[1]['kind'] == 'glimmer'][:8])
+        runs = {key[0] for key in self.rows}
+        self.unmatched = {run: rows for run, rows in self.unmatched.items() if run in runs}
+
+    def view(self, now, connected):
+        live = self.live if connected and self.at is not None and now - self.at <= 3 else None
+        loose = [row for run in sorted(self.unmatched, reverse=True) for row in self.unmatched[run]]
+        return dict(passive=True, live=live, caps=self.caps, rows=list(self.rows.values()), unmatched=loose,
+                    archive_missing=self.archive_missing)
+
+
 class RemoteHost:
     """A host read through the probe: over SSH, or, with `local` in its config, started on this computer."""
 
-    def __init__(self, config, source_factory, parse_metrics, discover=True, read_logs=True, origin=None):
+    def __init__(self, config, source_factory, parse_metrics, discover=True, read_logs=True, origin=None,
+                 include_ollama=True, include_gpu=True, include_cpu_sensors=True):
+        if config.get('hybrid'):
+            # Do not probe client tunnels or send any endpoint configuration to this host.
+            config = dict(config, endpoints=[])
+            discover = False
         self.config = config
         self.local = bool(config.get('local'))
         self.origin = origin or socket.gethostname()     # the computer InferDeck runs on, where client URLs are checked
         self.clients = {e['name']: None for e in config['endpoints'] if e.get('client_url')}
         self.make_endpoint = lambda e: RemoteEndpoint(e, source_factory, parse_metrics)
         self.endpoints = {e['name']: self.make_endpoint(e) for e in config['endpoints']}
+        self.retired = {}           # compact, bounded results only, never a live source or slot
+        self.hybrid = HybridHistory() if config.get('hybrid') else None
         self.discover = discover
         self.read_logs = read_logs
+        self.include_ollama = include_ollama
+        self.include_gpu = include_gpu
+        self.include_cpu_sensors = include_cpu_sensors
+        self.local_ports = self.on_listeners = None
         self.discovery_available = None
         self.shown = {}             # group -> names of the endpoints shown last
         self.profiles, self.profiles_at = None, None     # the profile switcher's state as the probe read it
@@ -590,24 +890,61 @@ class RemoteHost:
         # CPU and GPU load and storage, once per second from the probe (the full hardware sample comes every three
         # seconds); `storage_seen` keeps the storage rows in place once a host has reported them.
         self.second, self.second_at, self.storage_last, self.storage_seen = None, None, None, False
+        self.apu_seen = False       # the probe reads an AMD APU's bandwidth and limits: their rows stay
+        self.outages = DramOutages(config['name'], config.get('dram_log'))
+
+    def remember(self, key, rows):
+        for row in rows:
+            if row.get('end') is None or row.get('status') in ('lost', 'unseen'):
+                continue
+            identity = row.get('identity') or (key, row.get('task'), row['end'])
+            self.retired.setdefault(identity, dict(row, port=key[0]))
+        self.retired = dict(sorted(self.retired.items(), key=lambda p: p[1]['end'], reverse=True)[:RECENT_KEEP])
 
     def ingest(self, topic, data, now):
+        outage = []
+        # The callback takes the monitor lock. Never call it while holding the host lock.
+        if topic == '!discovery' and self.on_listeners is not None:
+            self.on_listeners(now, data)
         with self.lock:
             self.state = 'connected'
             if topic is None:
                 self.at, self.hardware = now, data
             elif topic == '!profiles':
                 self.profiles, self.profiles_at = data, now
+            elif topic == '!history' and self.hybrid:
+                self.hybrid.archive_missing = data is None
+                if data:
+                    self.hybrid.merge(data)
+            elif topic == '!journal':
+                key = data['endpoint']
+                if isinstance(key, list):
+                    key = tuple(key)
+                endpoint = self.endpoints.get(key)
+                if endpoint is not None and not endpoint.gone:
+                    endpoint.completed(data['journal'], data['instance'], now)
+                elif isinstance(key, tuple):
+                    # The discovery message may have replaced this worker before its EOF.
+                    for record in data['journal']:
+                        identity = (data['instance'], record['request'], record['completed'])
+                        self.remember(key, [dict(journal_row(record, now), identity=identity)])
             elif topic == '!second':
                 self.second, self.second_at = data, now
+                if self.hybrid:
+                    self.hybrid.sample(data.get('trace'), now)
                 if data.get('storage') is not None:
                     self.storage_last, self.storage_seen = data['storage'], True
+                self.apu_seen = self.apu_seen or data.get('apu') is not None
+                outage = self.outages.note(data.get('apu'), (data.get('gpu_util') or [None])[0], time.time())
             elif topic == '!discovery':
                 self.discovery_available = data['available']
                 if self.discovery_available:
                     current = {tuple(key): config for key, config in data['listeners']}
                     for key, endpoint in self.endpoints.items():
                         if isinstance(key, tuple):
+                            if key not in current and not endpoint.gone:
+                                self.remember(key, endpoint.view(now, False)['history'])
+                                endpoint.valid = False
                             endpoint.gone = key not in current
                     for key, config in current.items():
                         if key in self.endpoints:
@@ -624,8 +961,9 @@ class RemoteHost:
                                               for k, e in self.endpoints.items()}
             else:
                 key = tuple(topic) if isinstance(topic, list) else topic
-                if key in self.endpoints:
+                if key in self.endpoints and not self.endpoints[key].gone:
                     self.endpoints[key].ingest(now, data)
+        self.outages.write(outage)          # outside the lock: at most two lines per outage
 
     def view(self, now):
         with self.lock:
@@ -636,19 +974,25 @@ class RemoteHost:
             # A remote host's readings are taken on that host: the label says so, because they tell nothing about
             # whether a client here reaches it (that is the client line under an endpoint).
             state = '' if self.local and connected else 'SSH connected' if connected else self.state
+            views = self.endpoint_views(now, connected, connected and self.profiles_at is not None
+                                        and now - self.profiles_at <= STALE_SECONDS)
+            visible = {r.get('identity') for v in views if not v['gone'] for r in v['history']}
             return dict(name=self.config['name'], platform='Linux', age=age, state=state,
+                        retired=[row for key, row in self.retired.items() if key not in visible],
+                        hybrid=self.hybrid.view(now, connected) if self.hybrid else None,
                         discovery_available=self.discovery_available if connected else None,
                         unified_memory=self.config.get('unified_memory', False),
                         led_ports=self.config.get('led_ports'),
                         hardware=self.hardware if connected and age is not None and age <= STALE_SECONDS else {},
                         second=second, storage=(second or {}).get('storage'),
+                        second_age=None if second is None else now - self.second_at,
+                        apu_seen=self.apu_seen, dram_ceiling=self.config.get('dram_ceiling'),
                         storage_seen=self.storage_seen, storage_last=self.storage_last,     # labels while stale
-                        endpoints=self.endpoint_views(now, connected, connected and self.profiles_at is not None
-                                                      and now - self.profiles_at <= STALE_SECONDS))
+                        endpoints=views)
 
     def endpoint_views(self, now, connected, profiles_fresh=False):
         units = (self.profiles or {}).get('units') or {} if profiles_fresh else {}
-        switching = profiles_fresh and (self.profiles or {}).get('switching')
+        target = self.profiles.get('target') if profiles_fresh and self.profiles.get('switching') else None
         views = []
         for key, endpoint in self.endpoints.items():
             view = endpoint.view(now, connected)
@@ -679,6 +1023,7 @@ class RemoteHost:
             # The switcher's choice decides when it is known; an engine that answers is shown in any case. During a
             # switch the endpoint shown before keeps its place and height and says where the switch goes.
             chosen = [v['name'] for v in members if v['profile'] or v['state'] not in DOWN_STATES]
+            switching = target and any(target in v['profiles'] for v in members)
             if chosen and not switching:
                 self.shown[group] = chosen
             # Every unit read and none runs, nothing answers and no switch is under way: no profile is chosen (an engine
@@ -703,7 +1048,7 @@ class RemoteHost:
             last = [v for v in members if not v['standby']][-1]
             last['alternatives'] = alternatives
             if switching:
-                last['switching'] = self.profiles.get('target') or '?'
+                last['switching'] = target
         return views
 
     def watch_clients(self, stop, check=check_client):
@@ -750,8 +1095,16 @@ class RemoteHost:
                     self.process = None
                     self.state = 'probe stopped' if self.local else 'SSH disconnected'
                     self.hardware = {}
+                    self.profiles_at = self.second_at = None
+                    if self.hybrid:
+                        self.hybrid.reset()
                     for endpoint in self.endpoints.values():
                         endpoint.valid = False
+                    # The probe that lost the DRAM reading is gone: its outage ends here, without a resumption.
+                    outage = self.outages.close('ended', time.time(),
+                                                how='InferDeck closed' if stop.is_set() else 'probe ended')
+                    self.outages.last = None
+                self.outages.write(outage)
             if stop.wait(5):
                 break
 
@@ -759,7 +1112,11 @@ class RemoteHost:
         """What the probe on the host is told. The client URL is this computer's business; the host never sees it."""
         endpoints = [dict({k: v for k, v in e.items() if k != 'client_url'},
                           engine_log=self.read_logs and e.get('engine_log', False)) for e in self.config['endpoints']]
-        return dict(endpoints=endpoints, discover=self.discover,
+        return dict(endpoints=endpoints, discover=self.discover, local_ports=self.local_ports,
+                    include_ollama=self.include_ollama, include_gpu=self.include_gpu,
+                    include_cpu_sensors=self.include_cpu_sensors, journal_logs=self.read_logs,
+                    hybrid=self.config.get('hybrid'), hybrid_logs=self.read_logs,
+                    hybrid_history=self.config.get('hybrid_history') if self.read_logs else None,
                     discover_engine_logs=self.read_logs and self.config.get('discover_engine_logs', False),
                     profile_lock=self.config.get('profile_lock'), profile_log=self.config.get('profile_log'))
 

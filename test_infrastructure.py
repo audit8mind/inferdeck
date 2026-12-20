@@ -1,8 +1,10 @@
 import collections
 import json
+import os
 import re
 import http.server
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -445,6 +447,20 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual([(h['name'], h['ssh']) for h in config['hosts']], [('GPUBOX', 'gpubox')])
         options = deck.parse_options(['--infrastructure', str(Path(__file__).with_name('infrastructure.example.json'))])
         self.assertEqual([h['name'] for h in options.inventory['hosts']], ['GPUBOX'])
+
+    def test_hybrid_example_needs_no_local_server_or_configured_endpoint(self):
+        path = Path(__file__).with_name('infrastructure.hybrid.example.json')
+        options = deck.parse_options(['--hybrid-only', '--infrastructure', str(path), '--once'], saved_inventory=True)
+        monitor = deck.Monitor(options)
+        host, = monitor.hosts
+        self.assertEqual(host.config['hybrid'], dict(primary=8081, specialist=8082, gateway=8080))
+        self.assertFalse(host.local or host.clients or host.endpoints or host.discover or monitor.sources)
+        with patch('sys.stderr'):
+            for args in (['--local'], ['--demo'], ['--no-server-log'],
+                         ['--infrastructure', str(path.with_name('infrastructure.example.json'))]):
+                with self.assertRaises(SystemExit) as refused:
+                    deck.parse_options(['--hybrid-only', *args], saved_inventory=True)
+                self.assertEqual(refused.exception.code, 2)
 
     def test_length_reported_by_loop_guard_and_model_alias(self):
         source = self.monitor.sources[0]
@@ -995,7 +1011,7 @@ class InfrastructureTests(unittest.TestCase):
             self.assertEqual([deck.visible(line) for line in lines], [width] * 60)
         plain = deck.ANSI.sub('', '\n'.join(deck.render(snap, 130, 60))).splitlines()
         remote = plain[next(i for i, line in enumerate(plain) if 'GPUBOX' in line):]
-        labels = ('GPU', 'CPU', 'decode', 'prefill', 'Gufo I/O', 'NVMe read', 'NVMe write', 'RAM', 'GTT')
+        labels = ('GPU', 'decode', 'prefill', 'CPU', 'Gufo I/O', 'NVMe read', 'NVMe write', 'RAM', 'GTT')
         rows = {line[2:13].strip(): line for line in remote if line[2:13].strip() in labels}
         self.assertEqual(list(rows), list(labels))                     # this order, storage right under IO stall
         for label, line in rows.items():
@@ -1137,6 +1153,1051 @@ class InfrastructureTests(unittest.TestCase):
                 worker.join(2)
 
 
+def apu_table(activity=0, read=0, write=0, socket_mw=5000, gfx_mhz=600, form=3, content=0, fclk_mhz=0, uclk_mhz=0,
+              **limits):
+    """An amdgpu gpu_metrics table as the kernel writes it (format 3.0 unless told otherwise); bandwidths wrap."""
+    words = [0] * 130
+    words[19], words[45], words[46], words[85] = activity, read % 65536, write % 65536, gfx_mhz
+    words[89], words[91] = fclk_mhz, uclk_mhz
+    words[54], words[55] = socket_mw & 0xFFFF, socket_mw >> 16
+    for name, value in limits.items():
+        index = host_probe.APU_LIMITS[name]
+        words[index], words[index + 1] = value & 0xFFFF, value >> 16
+    return struct.pack('<HBB130H', 264, form, content, *words)
+
+
+class TransitionTests(unittest.TestCase):
+    setUp = InfrastructureTests.setUp
+    ports = dict(primary=18194, specialist=18199, gateway=18204)
+
+    @staticmethod
+    def records():
+        # Two real finishes 1.145 and 0.486 seconds before the Gufo container exited.
+        return [dict(request='r280', completed='2026-12-19T23:41:37.006881+01:00', status=200,
+                     prompt_tokens=7120, cached_tokens=7100, generated_tokens=22, ttft_ms=154.1),
+                dict(request='r281', completed='2026-12-19T23:41:37.665909+01:00', status=200,
+                     prompt_tokens=174164, cached_tokens=174125, generated_tokens=69, ttft_ms=200.1)]
+
+    def screen(self, now, width=120, height=64):
+        return '\n'.join(deck.ANSI.sub('', s) for s in deck.render(self.monitor.snapshot(now), width, height))
+
+    def test_gufo_completions_are_independent_of_poll_and_retirement(self):
+        # Run the real stream worker synchronously, without sockets, threads, files or Podman.
+        listing = 'LISTEN 0 512 127.0.0.1:18194 0.0.0.0:* users:(("gufo",pid=77,fd=9))'
+        records = self.records()
+        lines = [r['completed'] + ' [http] event=completed path=/v1/chat/completions ' +
+                 ' '.join(f'{k}={v}' for k, v in r.items() if k != 'completed') for r in records]
+        for condition in ('control', 'between polls', 'during poll', 'reader gone', 'owner gone'):
+            with self.subTest(condition=condition):
+                reader = unittest.mock.Mock(stdout=lines)
+                reader.poll.return_value = None
+                journal = host_probe.GufoJournal()
+                journal.pid, journal.process = 77, reader
+                journal.container = lambda pid: None
+                sent = []
+                owners = {18194: 'gufo'}
+                with patch.object(host_probe, 'GufoJournal', return_value=journal), \
+                     patch.object(host_probe, 'EngineLog'), \
+                     patch.object(host_probe.GPUProcessSampler, 'sample', return_value=[]), \
+                     patch.object(host_probe, 'port_owners', return_value=owners), \
+                     patch.object(host_probe, 'hardware', return_value=({}, None)), \
+                     patch.object(host_probe, 'listening', return_value=listing), \
+                     patch.object(host_probe, 'print', side_effect=lambda line, **kw: sent.append(json.loads(line))), \
+                     patch.object(threading, 'Thread') as thread, patch.object(time, 'sleep', side_effect=StopIteration):
+                    with self.assertRaises(StopIteration):
+                        host_probe.stream([self.ep.config])
+                    worker = thread.call_args_list[0].kwargs
+                    topic, config, retired = worker['args']
+                    def wait(seconds):
+                        if wait.called:
+                            retired.set()
+                            return
+                        wait.called = True
+                        journal.read(reader)
+                        if condition == 'owner gone':
+                            owners.clear()
+                        if condition == 'between polls':
+                            retired.set()
+                        if condition == 'reader gone':
+                            reader.poll.return_value = 0
+                    wait.called = False
+                    def poll(_):
+                        if wait.called and condition == 'during poll':
+                            retired.set()
+                        return dict(slots=[])
+                    with patch.object(retired, 'wait', side_effect=wait), patch.object(host_probe, 'poll_endpoint', poll):
+                        worker['target'](topic, config, retired)
+                packets = [data for event, data in sent if event == '!journal']
+                self.assertEqual([p['journal'][0]['request'] for p in packets], ['r280', 'r281'])
+                for packet in packets * 2:
+                    self.host.ingest('!journal', packet, 1)
+                self.assertEqual([r['task'] for r in self.ep.journal], [281, 280])
+                self.assertIsNone(self.ep.at)     # no implicit API heartbeat
+
+    def test_freezer_gateway_and_port_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'inventory.json'
+            for ports in (None, dict(self.ports, primary=True), dict(self.ports, specialist=18194),
+                          dict(self.ports, gateway=65536), self.ports):
+                path.write_text(json.dumps(dict(hosts=[dict(name='A', ssh='a', hybrid=ports)])))
+                if ports == self.ports:
+                    self.assertEqual(infra.inventory(path)['hosts'][0]['hybrid'], self.ports)
+                else:
+                    with self.assertRaises(ValueError):
+                        infra.inventory(path)
+        pids = {18194: 11, 18199: 12, 18204: 13}
+        owners = {18194: 'gufo', 18199: 'llama.cpp'}
+        with patch.object(Path, 'is_dir', return_value=True), patch.object(Path, 'read_text') as read:
+            read.side_effect = ['0::/test.slice', 'populated 1\nfrozen 1\n', 'MemAvailable: 4096 kB']
+            data = host_probe.hybrid_sample(self.ports, pids, owners)
+            self.assertEqual((data['primary'], data['specialist'], data['ram']), (11, 12, 4096*1024))
+            self.assertTrue(data['frozen'])
+            read.side_effect = FileNotFoundError
+            self.assertIsNone(host_probe.hybrid_sample(self.ports, pids, owners))
+            del pids[18204]
+            self.assertIsNone(host_probe.hybrid_sample(self.ports, pids, owners))
+
+    def test_same_id_different_instance(self):
+        for instance in ('a', 'b', 'a'):
+            self.ep.completed(self.records(), instance, 1)
+        self.assertEqual(len(self.ep.journal), 4)
+
+    def test_last_record_reaches_history_even_after_replacement(self):
+        key = (18198, '127.0.0.1', 'gufo', 72)
+        def discover(pid):
+            target = key[:3] + (pid,)
+            config = dict(name='gufo :18198', adapter='gufo', port=18198)
+            self.host.ingest('!discovery', dict(available=True, listeners=[(target, config)]), pid)
+        def finish(record):
+            self.host.ingest('!journal', dict(endpoint=list(key), instance='A', port=18198,
+                                               journal=[record]), 74)
+        discover(72)
+        finish(self.records()[0])
+        discover(73)
+        finish(self.records()[1])
+        finish(self.records()[0])
+        host = self.host.view(75)
+        self.assertEqual([r['task'] for r in host['retired']], [281, 280])
+        self.assertFalse(host['endpoints'][-1]['history'])
+        screen = self.screen(75)
+        self.assertIn('Past', screen)
+        self.assertIn("174'164", screen)
+        self.assertIn("7'120", screen)
+
+    def test_same_listener_returning_needs_a_new_sample(self):
+        key = (8080, '127.0.0.1', 'gufo', 72)
+        listeners = [(key, dict(name='Server', adapter='gufo', port=8080))]
+        self.host.ingest('!discovery', dict(available=True, listeners=listeners), 1)
+        active = dict(self.sample, slots=[dict(id=i, id_task=17+i, n_ctx=4096, is_processing=i == 0)
+                                          for i in range(2)])
+        self.host.ingest(key, active, 1)
+        self.host.ingest('!journal', dict(endpoint=key, instance='A', journal=self.records()), 1)
+        self.host.ingest('!discovery', dict(available=True, listeners=[]), 2)
+        self.assertEqual(len(self.host.view(2)['retired']), 2)
+        self.host.ingest('!discovery', dict(available=True, listeners=listeners), 3)
+        host = self.host.view(3)
+        view = host['endpoints'][-1]
+        self.assertEqual([s['observed'] for s in view['slots']], [None, None])
+        self.assertEqual([r['task'] for r in view['history']], [281, 280])
+        self.assertFalse(host['retired'])
+        self.host.ingest(key, active, 4)
+        self.assertEqual([s['observed'] for s in self.host.view(4)['endpoints'][-1]['slots']], [True, False])
+
+    def test_journal_reattaches_when_the_same_owner_returns(self):
+        journal = host_probe.GufoJournal()
+        process = unittest.mock.Mock(stdout=[])
+        process.poll.return_value = None
+        with patch.object(journal, 'container', return_value='container'), \
+             patch.object(host_probe.subprocess, 'Popen', return_value=process) as popen:
+            for _ in range(2):
+                self.assertEqual(journal.sample(73), [])
+                journal.close()
+            self.assertEqual(popen.call_count, 2)
+
+    def test_no_busy_or_rate_while_api_missing(self):
+        active = dict(self.sample, slots=[dict(id=0, id_task=17, n_ctx=4096, is_processing=True)])
+        for error in (dict(model_status=None), dict(health_status=503), dict(health='ok', slots_status=404)):
+            self.host.ingest('Inference', active, 1)
+            self.host.ingest('Inference', error, 2)
+            view = self.ep.view(2, True)
+            self.assertIsNone(view['slots'][0]['observed'])
+            self.assertEqual(view['rates'], {})
+            self.assertNotIn('1/1 busy', self.screen(2))
+            self.assertIn('—/1 busy', self.screen(2))
+
+    def test_switch_needs_a_new_event_in_this_lock(self):
+        tracker = host_probe.ProfileSwitch()
+        old = dict(switching=True, lock_id=('11','127'), since='2026-12-06 00:15:19', target='old')
+        now = time.mktime((2026,12,19,23,55,12,0,0,-1))
+        self.assertIsNone(tracker.update(old, now)['target'])
+        current = dict(old, since='2026-12-19 23:55:14', target='new')
+        self.assertEqual(tracker.update(current, now+5)['target'], 'new')
+        self.assertTrue(tracker.update(current, now+30)['switching'])
+        self.assertFalse(tracker.update(dict(current, lock_id=('11','128')), now+31)['switching'])
+        self.assertIsNone(tracker.update(dict(old, since='invalid'), now+32)['target'])
+
+    def test_switch_log_gap_cannot_turn_an_old_event_into_a_new_one(self):
+        tracker = host_probe.ProfileSwitch()
+        held = dict(switching=True, lock_id=('11', '127'), since='2026-12-19 23:55:12', target='old')
+        now = time.mktime((2026, 12, 19, 23, 55, 12, 0, 0, -1))
+        for index, state in enumerate([held, dict(held, since=None, target=None), held]):
+            self.assertFalse(tracker.update(state, now + index * .5)['switching'])
+
+    def test_hybrid_without_logs_never_infers_readiness_from_a_listener(self):
+        probe = host_probe.HybridProbe(self.ports, read_logs=False)
+        with patch.object(host_probe, 'hybrid_sample', return_value=dict(frozen=True)), \
+             patch.object(probe, 'gateway_sample') as gateway:
+            data = probe.sample({}, {})
+        gateway.assert_not_called()
+        self.assertTrue(data['frozen'])
+        self.assertEqual(data['state'], 'LOGS DISABLED')
+        self.assertNotIn('active', data)
+
+
+class PassiveHybridTests(unittest.TestCase):
+    ports = dict(primary=18198, specialist=18199, gateway=18204)
+    base = 1797720000000
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.logs = self.root / 'results'
+        (self.logs / 'swift').mkdir(parents=True)
+        (self.root / 'gateway.json').write_text(json.dumps(dict(port=18204, swift=18198, glimmer=18199,
+                                                               slots=2, minRam=25150, minGtt=22400)))
+        (self.logs / 'swift/ready.json').write_text('{"caps":[393216,393216]}')
+        self.gateway = self.logs / 'gateway.jsonl'
+        self.gateway.write_text(json.dumps(dict(event='listening', ms=self.base)) + '\n')
+        self.run_log = host_probe.HybridRun(self.root, self.ports, 4096)
+        self.run_log.read()
+
+    def put(self, ms, event, key=3, **kw):
+        if event == 'queued':
+            kw.setdefault('kind', 'glimmer')
+        self.run_log.event(dict(ms=self.base + ms, event=event, id=key, **kw))
+
+    def packet(self, ms, frozen=False):
+        return self.run_log.snapshot(self.base + ms, frozen)
+
+    def test_duo_queue_freeze_reap_recovery_and_two_returns(self):
+        self.put(68730, 'queued')
+        self.put(68730, 'selected', queuedMs=0)
+        self.put(69426, 'frozen')
+        self.put(69736, 'spawn')
+        self.put(69741, 'queued', 4, kind='swift')
+        self.put(69910, 'queued', 5, kind='swift')
+        data = self.packet(70000, True)
+        self.assertEqual([p['elapsed'] for p in data['pending']], [259, 90])
+        self.assertEqual(data['caps'], [393216, 393216])
+        self.assertEqual(data['active'][0]['phase'], 'spawn')
+        self.put(91402, 'ready')
+        self.put(91403, 'glimmer')
+        log = self.logs / 'glimmer-3.log'
+        log.write_text('slot launch_slot_: id 0 | task 1 | processing task, is_child = 0\n')
+        self.run_log.read()
+        self.assertEqual(self.packet(92000, True)['active'][0]['engine_phase'], 'inference')
+        with log.open('a') as f:
+            for phase, count, ms, rate in [('prompt eval', 398, 2197.49, 181.12), ('eval', 90, 1863.16, 47.77),
+                                           ('total', 488, 4060.65, 0)]:
+                f.write(f'print_timing: id 0 | task 1 | {phase} time = {ms} ms / {count} tokens '
+                        f'(  1 ms per token, {rate} tokens per second)\n')
+        self.put(95472, 'unloading')
+        self.assertFalse(self.packet(95500, True)['active'][0]['reaped'])
+        self.put(95914, 'reaped')
+        self.assertTrue(self.packet(96000, True)['active'][0]['reaped'])
+        self.put(96003, 'thawed')
+        self.put(96003, 'recovering')
+        self.assertEqual(self.packet(96200)['state'], 'RECOVERING')
+        self.put(96533, 'recovered')
+        self.put(96533, 'end', status=200, totalMs=27803)
+        for key, wait in [(4, 26792), (5, 26623)]:
+            self.put(96533, 'selected', key, queuedMs=wait)
+            self.put(96533, 'swift', key)
+        packet = self.packet(96700)
+        self.assertEqual([p['queuedMs'] for p in packet['active']], [26792, 26623])
+        self.assertFalse(packet['pending'])
+        self.put(97006, 'end', 4, status=200, totalMs=27265)
+        self.put(97666, 'end', 5, status=200, totalMs=27756)
+        (self.logs / 'swift/server.log').write_text(
+            self.swift('r281', 1129, 174125, 39, 200.1) + self.swift('r280', 469.2, 7100, 20, 154.1))
+        self.run_log.read()
+        packet = self.packet(98000)
+        a, b, g = packet['rows']
+        self.assertEqual([a['id'], b['id'], g['id']], [5, 4, 3])
+        self.assertEqual([a['engine']['cached_tokens'], b['engine']['cached_tokens']], [174125, 7100])
+        self.assertEqual([a['engine']['ttft_ms'], b['engine']['ttft_ms']], [200.1, 154.1])
+        self.assertTrue(a['inferred'] and b['inferred'])
+        self.assertEqual((g['load'], g['pause'], g['forward'], g['unload'], g['resume']),
+                         (21666, 26577, 4069, 442, 530))
+        self.assertEqual((g['engine']['prompt_tokens'], g['engine']['generated_tokens'], g['engine']['decode_tps']),
+                         (398, 90, 47.77))
+        self.assertNotIn('rows', self.packet(99000))
+        view = infra.HybridHistory()
+        view.sample(packet, 1)
+        for width in (80, 100, 120, 160):
+            for jobs in (False, True):
+                frame = deck.Frame()
+                if jobs:
+                    deck.hybrid_journal(frame, view.view(2, True), 0, width)
+                else:
+                    deck.hybrid_panel(frame, view.view(2, True), width)
+                lines = frame.lines(width, 28)
+                self.assertTrue(all(deck.visible(line) == width for line in lines))
+                text = '\n'.join(lines)
+                for value in ("174'125", "7'100", '26.623s', '26.792s', '21.666s', '26.577s', 'reaped'):
+                    self.assertIn(value, text)
+                self.assertNotIn('busy', text)
+
+    @staticmethod
+    def swift(request, duration, cached, fresh, ttft, mode='live'):
+        return (f'2026-12-19 22:41:37 [INFO] [http] request={request} event=completed method=POST '
+                f'path=/v1/chat/completions status=200 duration_ms={duration} ttft_ms={ttft} '
+                f'cache=memory cache_reuse={mode} cached_tokens={cached} prefill_tokens={fresh} '
+                f'prompt_tokens={cached+fresh} generated_tokens=22 body=never_export\n')
+
+    def test_explicit_cache_mode_and_ambiguous_completions(self):
+        for mode, cached, expected in [('ram', 2048, 'ram'), ('disk', 200, 'disk'), ('live', 200, 'live'),
+                                       ('none', 0, 'prefill'), ('none', 5, None), ('?', 10, None)]:
+            row = host_probe.swift_completion(self.swift('r4', 12, cached, 40, 90, mode).encode())
+            self.assertEqual(row['reuse'], expected)
+            self.assertNotIn('never_export', str(row))
+        for key in (4, 5):
+            self.put(97000, 'queued', key, kind='swift')
+            self.put(97000, 'selected', key, queuedMs=0)
+            self.put(97000, 'swift', key)
+            self.put(97500, 'end', key, status=200)
+        (self.logs / 'swift/server.log').write_text(self.swift('r1', 499, 2048, 40, 100))
+        self.run_log.read()
+        data = self.packet(98000)
+        self.assertTrue(all('engine' not in row for row in data['rows']))
+        self.assertEqual(data['unmatched'][0]['request'], 'r1')
+
+    def test_admission_failure_cancel_and_partial_gateway_lines(self):
+        for key in (62, 69, 73, 100):
+            self.put(10, 'queued', key)
+            self.put(20, 'selected', key, queuedMs=10)
+            self.put(20, 'draining', key)
+            if key == 62:
+                self.put(30, 'shortfall', key, ram=24586, freeGtt=23811, polls=124)
+            if key in (69, 73):
+                self.put(30, 'freezing', key)
+                if key == 73:
+                    self.put(40, 'frozen', key)
+                    self.put(50, 'spawn', key)
+                    self.put(100, 'reaped', key)
+                self.put(110, 'thawed', key)
+                self.put(120, 'recovered', key)
+            self.put(120, 'rejected', key, reason='client_disconnected' if key == 73 else 'insufficient_memory')
+            self.put(120, 'end', key, status=499 if key == 73 else 503)
+        self.put(140, 'queued', 101)
+        self.put(240, 'rejected', 101, reason='queue_timeout')
+        with self.gateway.open('a') as f:
+            f.write('{"event":"queued","kind":"swift","id":102,')
+        self.run_log.read()
+        data = self.packet(250)
+        self.assertFalse(data['pending'])
+        rows = {r['id']: r for r in data['rows']}
+        self.assertEqual(rows[62]['ram_missing'], 564)
+        self.assertNotIn('pause', rows[69])
+        self.assertNotIn('load', rows[73])
+        self.assertEqual(rows[73]['pause'], 70)
+        self.assertEqual(rows[100]['stage'], 'draining')
+        self.assertNotIn('ram_missing', rows[100])
+        self.assertEqual(rows[101]['wait_until_rejected'], 100)
+        self.assertNotIn('status', rows[101])
+        with self.gateway.open('a') as f:
+            f.write('"ms":1797720000270}\n')
+        self.run_log.read()
+        self.assertEqual(self.packet(300)['pending'][0]['id'], 102)
+
+    def test_memory_window_reset_and_rotated_file(self):
+        self.put(0, 'queued')
+        self.put(2200, 'end', status=200)
+        log = self.logs / 'node.jsonl'
+        samples = [dict(ms=self.base + i*1000, mono_ns=i*10**9, MemAvailable=25000-i*1000,
+                        pswpin=i*256, pswpout=i*512, psi_some_us=10000*i, psi_full_us=5000*i) for i in range(4)]
+        log.write_text(''.join(json.dumps(s)+'\n' for s in samples))
+        self.run_log.read()
+        data = self.packet(3000)
+        row = data['rows'][0]
+        self.assertEqual(row['low'], 23000)
+        self.assertEqual((row['memory']['swap_in_mib'], row['memory']['swap_out_mib']), (2, 4))
+        self.assertEqual((row['memory']['some_pct'], row['memory']['full_pct']), (1, .5))
+        self.assertFalse(self.packet(8000)['memory'])
+        self.assertNotIn('swap_out_mib', host_probe.memory_change(samples[1], dict(samples[2], pswpout=0), 4096))
+        log.write_text(json.dumps(samples[-1])+'\n')
+        self.run_log.read()
+        self.run_log.read()
+        self.assertEqual(self.run_log.finished()[0][0]['low'], 23000)
+        self.assertFalse(self.packet(3100)['change'])
+
+
+    def test_reconnect_replay_incarnation_and_stale(self):
+        self.put(12, 'queued')
+        self.put(150, 'end', status=499)
+        packet = self.packet(200)
+        history = infra.HybridHistory()
+        history.sample(packet, 1)
+        history.reset()
+        history.sample(packet, 5)
+        self.assertIsNone(history.view(10, True)['live'])
+        self.assertEqual(len(history.view(10, False)['rows']), 1)
+        history.sample(dict(packet, run=self.base+300), 10)
+        self.assertEqual(len(history.view(10, True)['rows']), 2)
+
+    def test_last_completion_between_ticks_and_archive_not_live(self):
+        probe = host_probe.HybridProbe(self.ports)
+        probe.reader = self.run_log
+        self.put(0, 'queued')
+        self.put(1, 'selected', queuedMs=1)
+        self.put(100, 'frozen')
+        self.put(200, 'thawed')
+        self.put(500, 'recovered')
+        with self.gateway.open('a') as f:
+            f.write(json.dumps(dict(ms=self.base+501, event='end', status=200, id=3))+'\n')
+        history = infra.HybridHistory()
+        history.sample(self.packet(150, True), 1)
+        history.sample(probe.sample({}, {}), 2)
+        view = history.view(2, True)
+        self.assertEqual(view['rows'][0]['pause'], 100)
+        self.assertEqual(view['live']['state'], 'NO LISTENER')
+        self.assertNotIn('active', view['live'])
+        self.assertEqual(view['rows'][0]['resume'], 300)
+        self.assertNotIn('low', view['rows'][0])
+
+    def test_memory_pressure_without_gateway_and_consistent_bar(self):
+        (self.root / 'pressure').mkdir()
+        (self.root / 'meminfo').write_text('MemAvailable:   8192 kB\nSwapFree: 4096 kB\n')
+        (self.root / 'vmstat').write_text('pswpin 0\npswpout 0\n')
+        (self.root / 'pressure/memory').write_text('some avg10=0 total=0\nfull avg10=0 total=0\n')
+        proc = host_probe.MemoryPressure(self.root, 4096)
+        with patch.object(time, 'time', side_effect=[1,2]), patch.object(time, 'monotonic_ns', side_effect=[0,10**9]):
+            proc.sample()
+            (self.root / 'vmstat').write_text('pswpin 0\npswpout 256\n')
+            (self.root / 'pressure/memory').write_text('some avg10=1 total=10000\nfull avg10=1 total=2000\n')
+            point, change = proc.sample()
+        self.assertEqual((point['MemAvailable'], point['SwapFree']), (8,4))
+        self.assertEqual((change['swap_out_mib'], change['some_pct'], change['full_pct']), (1,1,.2))
+        host = dict(name='A', hardware=dict(ram_available=3), hybrid=dict(passive=True,live=dict(memory=point)))
+        infra.HostTrends().annotate([host], 2)
+        self.assertEqual(host['hardware']['ram_available'], host['trend']['available'][-1]*2**20)
+
+    def test_archive_is_history_only_and_mismatched_run_is_rejected(self):
+        probe = host_probe.HybridProbe(self.ports)
+        with self.gateway.open('a') as f:
+            for name, extra in [('queued', dict(kind='swift')), ('end', dict(status=200))]:
+                f.write(json.dumps(dict(ms=self.base, event=name, id=4, **extra))+'\n')
+        data = probe.archive(self.root)
+        self.assertEqual(data['rows'][0]['id'], 4)
+        self.assertNotIn('active', data)
+        self.assertIsNone(host_probe.HybridProbe(dict(self.ports, gateway=18244)).archive(self.root))
+        h = infra.RemoteHost(dict(name='X', ssh='x', endpoints=[], hybrid=self.ports), None, None)
+        h.ingest('!history', data, 4)
+        snap = h.view(4)['hybrid']
+        self.assertIsNone(snap['live'])
+        self.assertEqual(len(snap['rows']), 1)
+
+    def test_passive_mode_never_creates_workers_or_client_checks(self):
+        path = self.root / 'inventory.json'
+        ep = dict(name='primary', port=18198, adapter='gufo', client_url='http://127.0.0.1:18204/v1/chat/completions')
+        path.write_text(json.dumps(dict(local='BOX', hosts=[
+            dict(name='A', ssh='a', hybrid=self.ports, endpoints=[ep]), dict(name='B', ssh='b', endpoints=[ep])])))
+        opts = deck.parse_options(['--infrastructure', str(path), '--hybrid-only', '--llamacpp-url',
+                                   'http://127.0.0.1:18204'], saved_inventory=True)
+        monitor = deck.Monitor(opts)
+        self.assertFalse(monitor.sources)
+        self.assertFalse(monitor.local_probe)
+        host, = monitor.hosts
+        self.assertFalse(host.clients)
+        self.assertFalse(host.probe_options()['endpoints'])
+        self.assertFalse(host.probe_options()['discover'])
+        listing = 'LISTEN 0 512 127.0.0.1:18198 0.0.0.0:* users:(("gufo",pid=77,fd=9))'
+        with patch.object(host_probe, 'hardware', return_value=({}, None)), \
+             patch.object(host_probe, 'listening', return_value=listing), patch.object(host_probe, 'print'), \
+             patch.object(threading, 'Thread') as thread, patch.object(time, 'sleep', side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                host_probe.stream([ep], discover=True, hybrid=self.ports)
+            self.assertEqual([call.kwargs['target'].__name__ for call in thread.call_args_list], ['second_loop'])
+
+
+class MemoryFlowTests(unittest.TestCase):
+    """DRAM bandwidth and limit residency of an AMD APU (probe), and their two rows in the overview."""
+
+    def feed(self, reader, start, seconds, read, activity, write=0, step=0.1, **limits):
+        """Readings every `step` s; `read` is the true MB/s at the end, reached linearly from the last true value."""
+        count = round(seconds / step)
+        first = getattr(self, 'true_read', read)
+        for index in range(1, count + 1):
+            self.true_read = first + (read - first) * index / count
+            counters = {name: round(self.counters.get(name, 0) + rate * step * index)
+                        for name, rate in limits.items()}
+            reader.add(start + index * step, apu_table(activity, round(self.true_read), write, **counters))
+        for name, rate in limits.items():
+            self.counters[name] = round(self.counters.get(name, 0) + rate * seconds)
+        return start + seconds
+
+    def setUp(self):
+        self.counters = {}
+
+    def test_gpu_metrics_table_is_read_only_in_format_3_0(self):
+        fields = host_probe.parse_gpu_metrics(apu_table(97, 31245, 3654, socket_mw=85011, gfx_mhz=2620, sppt=70000))
+        self.assertEqual((fields['activity'], fields['read'], fields['write']), (97, 31245, 3654))
+        self.assertEqual((fields['socket_mw'], fields['gfx_mhz'], fields['limits']['sppt']), (85011, 2620, 70000))
+        self.assertEqual(set(fields['limits']), set(host_probe.APU_LIMITS))
+        self.assertEqual((fields['fclk_mhz'], fields['uclk_mhz']), (0, 0))         # a table that does not fill them
+        clocks = host_probe.parse_gpu_metrics(apu_table(97, 31245, fclk_mhz=1685, uclk_mhz=1000))
+        self.assertEqual((clocks['fclk_mhz'], clocks['uclk_mhz'], clocks['gfx_mhz']), (1685, 1000, 600))
+        self.assertIsNone(host_probe.parse_gpu_metrics(apu_table(form=2, content=4)))     # older APUs: other layout
+        self.assertIsNone(host_probe.parse_gpu_metrics(apu_table(form=1, content=3)))     # discrete GPUs
+        self.assertIsNone(host_probe.parse_gpu_metrics(apu_table()[:100]))
+        self.assertIsNone(host_probe.parse_gpu_metrics(b''))
+        unreported = host_probe.parse_gpu_metrics(struct.pack('<HBB', 264, 3, 0) + b'\xff' * 260)
+        self.assertEqual((unreported['activity'], unreported['read'], unreported['limits']['spl']), (None, None, None))
+        self.assertEqual((unreported['fclk_mhz'], unreported['uclk_mhz']), (None, None))
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = Path(tmp, 'old'), Path(tmp, 'new')
+            for dev, form in ((old, 2), (new, 3)):
+                dev.mkdir()
+                (dev / 'gpu_metrics').write_bytes(apu_table(form=form))
+            self.assertIsNone(host_probe.apu_metrics([old, Path(tmp, 'absent')]))
+            self.assertEqual(host_probe.apu_metrics([old, new]).path, new / 'gpu_metrics')
+
+    def test_wrapping_bandwidth_is_followed_from_an_idle_second(self):
+        reader = host_probe.ApuMetrics(None)
+        now = self.feed(reader, 0.0, 1.2, 1500, activity=0)             # an idle second: the zero point
+        self.assertEqual(reader.take()['read'], 1500)
+        now = self.feed(reader, now, 2.0, 170000, activity=97, write=4500)   # two wraps on the way up
+        sample = reader.take()
+        self.assertEqual((sample['read'], sample['write'], sample['state']), (170000, 4500, 'ok'))
+        self.assertEqual(sample['readings'], 20)
+        now = self.feed(reader, now, 1.0, 52000, activity=60)           # and back down through both
+        self.assertEqual(reader.take()['read'], 52000)
+        self.feed(reader, now, 2.0, 900, activity=0)
+        self.assertEqual((reader.take()['read'], reader.healed), (900, 0))   # the next idle second agrees
+
+    def test_bandwidth_is_unknown_until_the_gpu_has_idled(self):
+        reader = host_probe.ApuMetrics(None)
+        now = self.feed(reader, 0.0, 3.0, 143000, activity=96)          # the probe starts while the engine decodes
+        sample = reader.take()
+        self.assertEqual((sample['read'], sample['write'], sample['state']), (None, None, 'zero point'))
+        now = self.feed(reader, now, 0.8, 2000, activity=1)             # idle, but not yet for a whole second
+        self.assertEqual(reader.take()['state'], 'zero point')
+        self.feed(reader, now, 0.4, 2000, activity=1)
+        self.assertEqual((reader.take()['read'], reader.take()['state']), (2000, 'ok'))
+
+    def test_a_late_reading_leaves_the_bandwidth_unknown_until_the_next_idle_second(self):
+        reader = host_probe.ApuMetrics(None)
+        now = self.feed(reader, 0.0, 1.2, 1500, activity=0)
+        now = self.feed(reader, now, 2.0, 170000, activity=97, sppt=1000)
+        self.assertEqual(reader.take()['read'], 170000)
+        self.counters['sppt'] += 300                                    # the limit held on in the meantime
+        now = self.feed(reader, now + 0.3, 0.6, 170000, activity=97, sppt=1000)   # 0.4 s without a reading
+        late = reader.take()
+        self.assertEqual((late['read'], late['write'], late['state']), (None, None, 'gap'))
+        self.assertEqual(late['gap'], 0.4)                              # how long the chain went without a reading
+        self.assertEqual(late['limits']['sppt'], 100.0)                 # cumulative counters lose nothing
+        now = self.feed(reader, now, 2.0, 150000, activity=97, sppt=1000)
+        self.assertEqual((reader.take()['read'], reader.take()['state']), (None, 'gap'))   # not guessed, not resumed
+        now = self.feed(reader, now + 1.9, 0.5, 150000, activity=97)    # a longer gap while the chain is broken
+        self.assertEqual((reader.take()['state'], reader.take()['gap']), ('gap', 0.4))     # the one that broke it
+        now = self.feed(reader, now, 1.5, 1200, activity=0)
+        healed = reader.take()
+        self.assertEqual((healed['read'], healed['state'], healed['gap']), (1200, 'ok', None))
+        now = self.feed(reader, now, 1.0, 150000, activity=97)
+        now = self.feed(reader, now + 2.4, 0.3, 150000, activity=97)    # the next break names its own length
+        self.assertEqual((reader.take()['state'], reader.take()['gap']), ('gap', 2.5))
+        reader.add(now + 9.0, None)                                     # the table became unreadable
+        self.assertEqual(reader.take(), dict(read=None, write=None, state='no reading', gap=None, limits=None,
+                                             watts=None, gfx_mhz=None, fclk_mhz=None, uclk_mhz=None, readings=0))
+
+    def test_a_reading_that_fails_breaks_the_chain_without_a_length(self):
+        reader = host_probe.ApuMetrics(None)
+        now = self.feed(reader, 0.0, 1.2, 1500, activity=0)
+        now = self.feed(reader, now, 1.0, 170000, activity=97)
+        reader.add(now + 0.1, b'')                                      # on time, but not a table
+        now = self.feed(reader, now + 0.1, 1.0, 170000, activity=97)
+        sample = reader.take()
+        self.assertEqual((sample['read'], sample['state'], sample['gap']), (None, 'gap', None))
+
+    def test_a_reader_that_cannot_run_for_a_moment_reports_the_length_of_the_gap(self):
+        # The late reading made, not injected: the probe's reader thread runs on its real clock against a table that
+        # stands for a decode at 150 GB/s, and another thread keeps the interpreter for about half a second (a
+        # single call that does not give it up). The reader's next reading is late by that much.
+        class Table:
+            @staticmethod
+            def read_bytes():
+                return apu_table(97, 150000, 4500, uclk_mhz=1000, fclk_mhz=1685)
+        reader, stop = host_probe.ApuMetrics(Table()), threading.Event()
+        reader.true = dict(read=150000, write=4500)                     # as after an idle second: the chain is known
+        thread = threading.Thread(target=reader.run, args=(stop,), daemon=True)
+        thread.start()
+        try:
+            time.sleep(0.45)
+            self.assertEqual(reader.take()['state'], 'ok')
+            count, started = 2_000_000, time.monotonic()
+            sum(range(count))
+            count = int(count * 0.5 / max(time.monotonic() - started, 1e-6))     # sized to about 0.5 s on this machine
+            started = time.monotonic()
+            sum(range(count))                                           # holds the interpreter: no reading meanwhile
+            held = time.monotonic() - started
+            time.sleep(0.35)
+        finally:
+            stop.set()
+            thread.join(2)
+        sample = reader.take()
+        if held <= host_probe.GPU_METRICS_GAP + 0.1:
+            self.skipTest(f'the interpreter was held for {held:.2f} s only')
+        self.assertEqual((sample['read'], sample['state']), (None, 'gap'))
+        self.assertTrue(held - 0.02 <= sample['gap'] <= held + 0.25, (held, sample['gap']))
+
+    def test_limit_share_is_the_counters_advance_over_the_time_measured(self):
+        reader = host_probe.ApuMetrics(None)
+        now = self.feed(reader, 0.0, 1.0, 1000, activity=0, sppt=0, fppt=0)
+        self.assertIsNone(reader.take()['limits'])                      # one reading is no advance
+        now = self.feed(reader, now, 1.0, 1000, activity=90, sppt=1000, fppt=220)
+        sample = reader.take()
+        self.assertEqual((sample['limits']['sppt'], sample['limits']['fppt'], sample['limits']['spl']), (100.0, 22.0, 0.0))
+        self.assertEqual((sample['watts'], sample['gfx_mhz']), (5.0, 600))
+        now = self.feed(reader, now, 2.0, 1000, activity=90, sppt=500)  # two seconds between two questions
+        self.assertEqual(reader.take()['limits']['sppt'], 50.0)
+        self.counters['sppt'] = 10                                      # the counter started again
+        now = self.feed(reader, now, 1.0, 1000, activity=90, sppt=0)
+        self.assertIsNone(reader.take()['limits']['sppt'])
+        self.feed(reader, now, 1.0, 1000, activity=90, sppt=5000)       # faster than time: not milliseconds
+        self.assertIsNone(reader.take()['limits']['sppt'])
+
+    def replay(self, drop=()):
+        """The recorded readings through the reader, asked once per recorded second: (second, sample) pairs."""
+        data = json.loads((Path(__file__).parent / 'tests' / 'fixtures' / 'apu-gpu-metrics-10hz.json').read_text())
+        fields = data['fields']
+        reader, samples, second = host_probe.ApuMetrics(None), [], 0
+        for index, values in enumerate(data['rows']):
+            row = dict(zip(fields, values))
+            if index in drop:
+                continue
+            if int(row['t']) > second:
+                samples.append((second, reader.take()))
+                second = int(row['t'])
+            reader.add(row['t'], apu_table(row['activity'], row['read'], row['write'], row['socket_mw'], row['gfx_mhz'],
+                                           **{name: row[name] for name in fields[6:]}))
+        return reader, samples
+
+    def test_recorded_inference_load_is_followed_without_a_wrong_wrap(self):
+        reader, samples = self.replay()
+        known = [(second, sample) for second, sample in samples if sample['read'] is not None]
+        first = known[0][0]
+        self.assertTrue(30 <= first <= 34, first)                       # started under load: unknown until the idle
+        self.assertTrue(all(s['state'] == 'zero point' for second, s in samples if second < first))
+        self.assertEqual(len(known), len(samples) - first)              # ten readings per second: never lost again
+        peak = max(sample['read'] for _, sample in known)
+        self.assertTrue(160000 <= peak <= 180000, peak)                 # a request's first seconds, above 100 W
+        self.assertEqual(reader.healed, 0)                              # the idle second at the end found no error
+        self.assertTrue(samples[-1][1]['read'] < 5000)
+        boost = [sample for second, sample in samples if 37 <= second <= 40]       # a request after an idle
+        self.assertTrue(all(sample['limits']['sppt'] < 1 and sample['watts'] > 90 for sample in boost))
+        held = [sample for second, sample in samples if 43 <= second <= 49]         # then the slow limit holds
+        self.assertTrue(all(sample['limits']['sppt'] >= 99 and 85 <= sample['watts'] < 93 for sample in held))
+        self.assertTrue(all(share is not None and 0 <= share <= 100 for second, sample in samples if second
+                            for share in sample['limits'].values()))
+
+    def test_recorded_load_with_lost_readings_stays_unknown_until_it_idles(self):
+        reader, samples = self.replay(drop=range(600, 604))             # 0.4 s without a reading at second 60
+        states = {second: sample['state'] for second, sample in samples}
+        self.assertEqual((states[58], states[60], states[100], states[126]), ('ok', 'gap', 'gap', 'gap'))
+        self.assertTrue(all(sample['read'] is None for second, sample in samples if 60 <= second <= 126))
+        self.assertEqual(samples[-1][1]['state'], 'ok')                 # idle from second 127 on
+        self.assertTrue(all(sample['limits'] is not None for second, sample in samples if second >= 1))
+
+    def host(self, apu='ok', slots=({'activity': 'decode', 'observed': True, 'decode_rate': 105.0},), processes=1,
+             gap=None, clocks=None, **more):
+        """A Linux host's view as RemoteHost builds it, with the probe's APU reading of this second. `clocks` is
+        (memory, fabric) in MHz for a table that reports them."""
+        reading = dict(read=143000, write=4500, state='ok', watts=85.0, gfx_mhz=2620, readings=10,
+                       limits=dict(prochot=0.0, spl=0.0, fppt=3.0, sppt=100.0, thm_core=0.0, thm_gfx=0.0, thm_soc=0.0))
+        if apu != 'ok':
+            reading.update(read=None, write=None, state=apu, gap=gap)
+        if clocks:
+            reading.update(uclk_mhz=clocks[0], fclk_mhz=clocks[1])
+        gpu = dict(name='AMD Radeon 8060S Graphics', util=96, temp=61, watts=80.0, gtt_used=20 * 2**30,
+                   gtt_total=56 * 2**30, vram_used=2 * 2**30, vram_total=2 * 2**30)
+        hardware = dict(ram_total=60 * 2**30, ram_available=20 * 2**30, cpu=4.0, gpus=[gpu],
+                        gpu_processes=[dict(pid=100 + i, name='engine', activity='active') for i in range(processes)])
+        host = dict(name='GPUBOX', platform='Linux', state='', age=0.5, unified_memory=True, hardware=hardware,
+                    second=dict(cpu=4.0, gpu_util=[96], apu=reading), second_age=0.3, apu_seen=True,
+                    dram_ceiling=242, endpoints=[dict(slots=[dict(slot) for slot in slots])])
+        host.update(more)
+        return host
+
+    def run_seconds(self, trends, seconds, start=0, **host):
+        for second in range(start, start + seconds):
+            view = self.host(**host)
+            trends.annotate([view], second)
+        return view
+
+    def rows(self, host, width=130):
+        host = dict(host, endpoints=[])
+        plain = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(dict(now=9.0, wall_offset=0.0, hosts=[host]),
+                                                                       width, 40, {}))).splitlines()
+        return {line[2:13].strip(): (index, line) for index, line in enumerate(plain) if line[2:13].strip()}
+
+    def test_bytes_per_token_needs_five_seconds_of_nothing_but_decode(self):
+        trends = infra.HostTrends()
+        self.assertEqual(self.run_seconds(trends, 4)['flow']['per_token'],
+                         dict(value=None, decoding=None, why=None, window=infra.PER_TOKEN_WINDOW))
+        per_token = self.run_seconds(trends, 1, 4)['flow']['per_token']
+        self.assertAlmostEqual(per_token['value'], 143 / 105, places=3)
+        self.assertEqual((per_token['decoding'], per_token['why']), ((1, 1), None))
+        two = [{'activity': 'decode', 'observed': True, 'decode_rate': 70.0}] * 2
+        mixed = self.run_seconds(trends, 1, 5, slots=two)['flow']['per_token']
+        self.assertEqual(mixed['decoding'], (1, 2))                     # the window spans one and two requests
+        both = self.run_seconds(trends, 4, 6, slots=two)['flow']['per_token']
+        self.assertAlmostEqual(both['value'], 143 / 140, places=3)      # per token of both requests together
+        self.assertEqual(both['decoding'], (2, 2))
+        prefill = [two[0], {'activity': 'prefill', 'observed': True, 'prefill_rate': None}]
+        self.assertEqual(self.run_seconds(trends, 1, 10, slots=prefill)['flow']['per_token'],
+                         dict(value=None, decoding=(1, 2), why='prefill', window=infra.PER_TOKEN_WINDOW))    # its reads are not decode's
+        self.assertEqual(self.run_seconds(trends, 4, 11)['flow']['per_token']['why'], 'prefill')   # still in the window
+        self.assertIsNotNone(self.run_seconds(trends, 1, 15)['flow']['per_token']['value'])
+        assigned = [two[0], {'activity': 'assigned', 'observed': True}]
+        self.assertEqual(self.run_seconds(trends, 1, 16, slots=assigned)['flow']['per_token']['why'], 'other request')
+        trends = infra.HostTrends()
+        self.assertEqual(self.run_seconds(trends, 5, processes=2)['flow']['per_token']['why'], 'other GPU work')
+        trends = infra.HostTrends()
+        self.run_seconds(trends, 4)
+        self.assertEqual(self.run_seconds(trends, 1, 4, apu='gap')['flow']['per_token']['why'], 'bandwidth unknown')
+        trends = infra.HostTrends()
+        idle = [{'activity': 'idle', 'observed': False}]
+        self.assertEqual(self.run_seconds(trends, 6, slots=idle)['flow']['per_token'],
+                         dict(value=None, decoding=None, why=None, window=infra.PER_TOKEN_WINDOW))  # nothing decodes
+        trends = infra.HostTrends()
+        starting = [{'activity': 'decode', 'observed': True, 'decode_rate': None}]
+        self.assertEqual(self.run_seconds(trends, 6, slots=starting)['flow']['per_token'],
+                         dict(value=None, decoding=(1, 1), why=None, window=infra.PER_TOKEN_WINDOW))  # no rate yet
+
+    def test_memory_and_limit_rows_stand_under_decode_on_the_same_seconds(self):
+        trends = infra.HostTrends()
+        rows = self.rows(self.run_seconds(trends, 8))
+        labels = ('GPU', 'decode', 'prefill', 'DRAM', 'limit', 'CPU', 'RAM', 'GTT')
+        self.assertEqual([label for label in rows if label in labels], list(labels))
+        self.assertEqual([rows[label][0] - rows['GPU'][0] for label in labels[:6]], [0, 1, 2, 3, 4, 5])
+        dram, limit = rows['DRAM'][1], rows['limit'][1]
+        self.assertEqual(dram.split()[1:3], ['143', 'GB/s'])
+        self.assertTrue(dram.rstrip().endswith(' 59% of 242   write  4.5    1.36 GB/tok (5 s)'))
+        self.assertEqual(limit.split()[1], '100%')
+        self.assertIn('SoC power (sPPT)   GFX 2.62 GHz', limit)
+        self.assertIn('SoC 85.0 W', rows['GPU'][1])                     # the second's reading, not the 3-s sample
+        graph = slice(26, 42)
+        for label in ('GPU', 'decode', 'DRAM', 'limit', 'CPU'):
+            line = rows[label][1]
+            self.assertTrue(line[23] != ' ' and line[24:26] == '  ', label)        # values end in one column
+            self.assertEqual(len(line[graph].strip()), 8, label)                    # eight seconds, the same cells
+        self.assertEqual(dram[graph].strip(), '▅' * 8)                 # 143 of 242: the scale is the ceiling
+        view = dict(self.run_seconds(trends, 1, 8), endpoints=[])
+        for width in (80, 110, 140):                                    # details are cut, never wrapped
+            lines = deck.infrastructure_frame(dict(now=9.0, wall_offset=0.0, hosts=[view]), width, 40, {})
+            self.assertEqual({deck.visible(line) for line in lines}, {width})
+        two = self.rows(self.run_seconds(trends, 5, 9, slots=[{'activity': 'decode', 'observed': True,
+                                                                'decode_rate': 70.0}] * 2))
+        self.assertIn('1.02 GB/tok (5 s, 2 decoding)', two['DRAM'][1])
+        without = self.rows(self.run_seconds(trends, 1, 14, dram_ceiling=None))
+        self.assertIn('peak 143   write  4.5', without['DRAM'][1])      # no ceiling configured: against the peak seen
+
+    def test_the_per_token_figure_names_its_five_seconds_and_fits_100_columns(self):
+        # The `now` values are the last second's, the figure covers five: it says so, in a window of 100 columns too.
+        trends = infra.HostTrends()
+
+        def dram(view):
+            return self.rows(view, width=100)['DRAM'][1].rstrip()
+        self.assertTrue(dram(self.run_seconds(trends, 5)).endswith('   1.36 GB/tok (5 s)'))
+        two = [{'activity': 'decode', 'observed': True, 'decode_rate': 70.0}] * 2
+        mixed = dram(self.run_seconds(trends, 1, 5, slots=two))
+        self.assertTrue(mixed.endswith(' GB/tok (5 s, 1–2 decoding)'))          # the longest form, not cut
+        self.assertLessEqual(len(mixed), 100)
+        self.assertTrue(dram(self.run_seconds(trends, 4, 6, slots=two)).endswith('   1.02 GB/tok (5 s, 2 decoding)'))
+        # Without a figure the reason stands alone: there is nothing the five seconds would describe.
+        prefill = [two[0], {'activity': 'prefill', 'observed': True, 'prefill_rate': None}]
+        self.assertTrue(dram(self.run_seconds(trends, 1, 10, slots=prefill)).endswith('       — GB/tok (prefill)'))
+        self.assertEqual(deck.per_token_text(dict(value=1.5, decoding=(1, 1), why=None)).strip(), '1.50 GB/tok')
+
+    def test_frames_between_two_seconds_draw_the_limit_of_the_second_shown(self):
+        # The window draws several frames per second. Within a second the reading can fall to 0 % or go stale while
+        # the row still shows the last second's share; it must keep that second's name and not fail.
+        on = dict(prochot=0.0, spl=0.0, fppt=0.0, sppt=9.0, thm_core=0.0, thm_gfx=0.0, thm_soc=0.0)
+        for later in (dict(limits=dict(on, sppt=0.0)), dict(second_age=infra.READING_FRESH + 1),
+                      dict(limits=dict(on, sppt=None))):
+            trends = infra.HostTrends()
+            view = self.host()
+            view['second']['apu']['limits'] = on
+            trends.annotate([view], 10.0)
+            view = self.host(**{k: v for k, v in later.items() if k != 'limits'})
+            if 'limits' in later:
+                view['second']['apu']['limits'] = later['limits']
+            trends.annotate([view], 10.4)                               # the same trend second, a later frame
+            row = self.rows(view)['limit'][1]
+            self.assertEqual(row.split()[1], '9%', later)
+            self.assertIn('SoC power (sPPT)', row)
+            trends.annotate([view], 11.0)                               # the next second takes the new reading
+            self.assertNotIn('SoC power (sPPT)', self.rows(view)['limit'][1])
+
+    def test_unknown_bandwidth_reads_as_unknown_and_moves_no_row(self):
+        trends = infra.HostTrends()
+        known = self.rows(self.run_seconds(trends, 6))
+        for second, (state, text) in enumerate((('zero point', 'unknown: needs 1 s of GPU idle as zero point'),
+                                                ('gap', 'unknown: a reading failed, needs 1 s of GPU idle'),
+                                                ('inconsistent', 'unknown: readings do not fit, needs 1 s of GPU idle')), 6):
+            rows = self.rows(self.run_seconds(trends, 1, second, apu=state))
+            self.assertEqual(rows['DRAM'][1].split()[1], '—', state)
+            self.assertIn(text, rows['DRAM'][1])
+            self.assertNotIn('GB/s', rows['DRAM'][1])
+            self.assertEqual(rows['limit'][1].split()[1], '100%')       # the limit does not depend on the zero point
+            self.assertEqual({k: v[0] for k, v in rows.items()}, {k: v[0] for k, v in known.items()})
+        self.assertEqual(rows['DRAM'][1][26:42].count('·'), 3)          # three unknown seconds in the graph
+        # No reading from the host (its probe is behind): both rows stay and say so.
+        stale = self.rows(self.run_seconds(trends, 1, 9, second=None, second_age=None))
+        for label in ('DRAM', 'limit'):
+            self.assertEqual(stale[label][1].split()[1], '—')
+            self.assertTrue(stale[label][1].rstrip().endswith('   no reading'), label)
+        self.assertEqual({k: v[0] for k, v in stale.items()}, {k: v[0] for k, v in known.items()})
+        old = self.rows(self.run_seconds(trends, 1, 10, second_age=infra.READING_FRESH + 1))
+        self.assertEqual(old['DRAM'][1].split()[1], '—')                # an old reading is not shown as now
+
+    def test_a_late_reading_says_how_long_the_host_went_without_one(self):
+        trends = infra.HostTrends()
+        known = self.rows(self.run_seconds(trends, 6))
+        cases = ((0.42, 'unknown: no reading for 0.42 s, needs 1 s of GPU idle'),
+                 (0.26, 'unknown: no reading for 0.26 s, needs 1 s of GPU idle'),
+                 (12.34, 'unknown: no reading for 12.3 s, needs 1 s of GPU idle'),
+                 (312.0, 'unknown: no reading for 312 s, needs 1 s of GPU idle'),
+                 (None, 'unknown: a reading failed, needs 1 s of GPU idle'))        # not late: no length
+        for second, (gap, text) in enumerate(cases, 6):
+            view = self.run_seconds(trends, 1, second, apu='gap', gap=gap)
+            rows = self.rows(view)
+            self.assertEqual({k: v[0] for k, v in rows.items()}, {k: v[0] for k, v in known.items()})   # no row moved
+            for width in (100, 120, 140):                               # not cut at the widths in use
+                dram = self.rows(view, width)['DRAM'][1].rstrip()
+                self.assertTrue(dram.endswith('   ' + text), (width, dram))
+                self.assertEqual(dram.split()[1], '—')
+                self.assertLessEqual(len(dram), width)
+        self.assertEqual(deck.flow_unknown_text('zero point', 0.4), 'unknown: needs 1 s of GPU idle as zero point')
+        self.assertEqual(deck.flow_unknown_text('ok'), 'unknown')       # a frame before the next second's value
+
+    def test_memory_and_fabric_clock_stand_beside_the_gpu_clock(self):
+        trends = infra.HostTrends()
+        known = self.rows(self.run_seconds(trends, 6))
+        self.assertTrue(known['limit'][1].rstrip().endswith('SoC power (sPPT)   GFX 2.62 GHz'))    # never reported
+        for width in (100, 120, 140):
+            view = self.run_seconds(trends, 1, 6, clocks=(1000, 1685))
+            limit = self.rows(view, width)['limit'][1].rstrip()
+            self.assertTrue(limit.endswith('SoC power (sPPT)   GFX 2.62  MCLK 1.00  FCLK 1.69 GHz'), limit)
+            self.assertLessEqual(len(limit), width)
+        # The row is no wider than the DRAM row above it in its longest form, so it needs no wider window.
+        two = [{'activity': 'decode', 'observed': True, 'decode_rate': 70.0}] * 2
+        wide = infra.HostTrends()
+        self.run_seconds(wide, 5, clocks=(1000, 1685))
+        mixed = self.rows(self.run_seconds(wide, 1, 5, slots=two, clocks=(1000, 1685)), 100)
+        self.assertTrue(mixed['DRAM'][1].rstrip().endswith(' GB/tok (5 s, 1–2 decoding)'))
+        self.assertLessEqual(len(mixed['limit'][1].rstrip()), len(mixed['DRAM'][1].rstrip()))
+        rows = self.rows(self.run_seconds(trends, 1, 7, clocks=(1000, 1685)))
+        self.assertEqual({k: v[0] for k, v in rows.items()}, {k: v[0] for k, v in known.items()})  # no row moved
+        # Once reported, both keep their place: a missing value reads —, 0 MHz is no clock.
+        missing = self.rows(self.run_seconds(trends, 1, 8))['limit'][1].rstrip()
+        self.assertTrue(missing.endswith('SoC power (sPPT)   GFX 2.62  MCLK —  FCLK — GHz'), missing)
+        zero = self.rows(self.run_seconds(trends, 1, 9, clocks=(0, 1910)))['limit'][1].rstrip()
+        self.assertTrue(zero.endswith('SoC power (sPPT)   GFX 2.62  MCLK —  FCLK 1.91 GHz'), zero)
+        # A table that fills only one of them shows that one.
+        only = infra.HostTrends()
+        fabric = self.rows(self.run_seconds(only, 2, clocks=(0, 1700)))['limit'][1].rstrip()
+        self.assertTrue(fabric.endswith('SoC power (sPPT)   GFX 2.62  FCLK 1.70 GHz'), fabric)
+        view = dict(self.run_seconds(trends, 1, 10, clocks=(1000, 1685)), endpoints=[])
+        for width in (80, 100, 110, 140):                               # details are cut, never wrapped
+            lines = deck.infrastructure_frame(dict(now=9.0, wall_offset=0.0, hosts=[view]), width, 40, {})
+            self.assertEqual({deck.visible(line) for line in lines}, {width})
+
+    def test_an_nvml_host_gets_neither_row(self):
+        # NVML's memory share is in the sample (see `Nvml.sample`); the overview shows no row for it.
+        gpu = dict(name='NVIDIA test GPU', util=92, mem_busy=38, temperature=70, power=74.0, power_limit=75.0,
+                   clock_sm=2400, vram_used=7 * 2**30, vram_total=8 * 2**30)
+        host = dict(name='LAPTOP', platform='Windows', state='', age=0.5, unified_memory=False, endpoints=[],
+                    hardware=dict(ram_total=32 * 2**30, ram_available=8 * 2**30, gpus=[gpu]))
+        trends = infra.HostTrends()
+        for second in range(6):
+            trends.annotate([host], second)
+        rows = self.rows(host)
+        labels = ('GPU', 'decode', 'prefill', 'CPU', 'RAM', 'VRAM')
+        self.assertEqual([label for label in rows if label in labels + ('DRAM', 'VRAM busy', 'limit')], list(labels))
+        self.assertNotIn('GB/', '\n'.join(line for _, line in rows.values()))
+        self.assertNotIn('flow', host)
+        self.assertEqual((host['trend']['mem'], host['trend']['limit']), ([None] * 6, [None] * 6))
+
+    def test_an_nvml_gpu_shows_its_enforced_power_limit_beside_the_draw(self):
+        # The limit the driver enforces right now moves under load. It stands in the GPU row, without a row of its own.
+        trends = infra.HostTrends()
+
+        def gpu_row(second, **reading):
+            gpu = dict(dict(name='NVIDIA test GPU', util=71, temperature=70, power=64.5), **reading)
+            host = dict(name='LAPTOP', platform='Windows', state='', age=0.5, unified_memory=False, endpoints=[],
+                        hardware=dict(ram_total=32 * 2**30, ram_available=8 * 2**30, gpus=[gpu]))
+            trends.annotate([host], second)
+            return self.rows(host, width=100)['GPU'][1].rstrip()
+        self.assertTrue(gpu_row(0).endswith('   64.5 W   test'))                 # no limit reported: the draw alone
+        self.assertTrue(gpu_row(1, power_limit=None).endswith('   64.5 W   test'))
+        self.assertTrue(gpu_row(2, power_limit=0).endswith('   64.5 W   test'))  # 0 W is not a limit
+        self.assertTrue(gpu_row(3, power_limit=65.8).endswith('   64.5 / 65.8 W   test'))
+        self.assertTrue(gpu_row(4, power=8.4, power_limit=75.0).endswith('   8.4 / 75.0 W   test'))
+        self.assertTrue(gpu_row(5, power=66.9, power_limit=64.5).endswith('   66.9 / 64.5 W   test'))   # as read
+        # Once the GPU has reported a limit, a missing value reads — and the text keeps its form.
+        self.assertTrue(gpu_row(6, power_limit=None).endswith('   64.5 / — W   test'))
+        self.assertTrue(gpu_row(7, power=None, power_limit=75.0).endswith('   — / 75.0 W   test'))
+        neither = gpu_row(8, power=None, power_limit=None)
+        self.assertTrue(neither.endswith('   test') and ' W ' not in neither)    # neither value: the name alone
+        self.assertTrue(gpu_row(9, power_limit=65.8).endswith('   64.5 / 65.8 W   test'))
+        # An APU's SoC power comes from the probe; no limit stands beside it.
+        apu = self.rows(self.run_seconds(infra.HostTrends(), 2))['GPU'][1]
+        self.assertIn('SoC 85.0 W   Radeon 8060S', apu)
+        self.assertNotIn(' / ', apu)
+
+    def test_power_text_covers_every_combination(self):
+        text = deck.power_text
+        self.assertEqual(text(64.5, 65.8, False), '64.5 / 65.8 W')
+        self.assertEqual(text(64.5, None, False), '64.5 W')
+        self.assertEqual(text(64.5, None, True), '64.5 / — W')
+        self.assertEqual(text(None, 75.0, False), '— / 75.0 W')
+        self.assertEqual(text(None, None, True), '')
+        self.assertEqual(text(85.0, None, False, 'SoC '), 'SoC 85.0 W')
+        self.assertEqual(text(120.4, 150.0, True), '120.4 / 150.0 W')
+
+    def test_hosts_without_an_apu_reading_get_no_such_rows(self):
+        host = self.host(apu_seen=False, second=dict(cpu=4.0, gpu_util=[96]))
+        infra.HostTrends().annotate([host], 0)
+        self.assertNotIn('flow', host)
+        self.assertEqual([label for label in self.rows(host) if label in ('DRAM', 'VRAM busy', 'limit')], [])
+
+    def test_inventory_takes_a_measured_dram_ceiling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'hosts.json')
+            for value, valid in ((241.7, True), (242, True), ('242', False), (0, False), (True, False)):
+                path.write_text(json.dumps(dict(hosts=[dict(name='GPUBOX', ssh='gpubox', dram_ceiling=value)])))
+                if valid:
+                    self.assertEqual(infra.inventory(path)['hosts'][0]['dram_ceiling'], value)
+                else:
+                    with self.assertRaises(ValueError):
+                        infra.inventory(path)
+
+
+class DramOutageLogTests(unittest.TestCase):
+    """The optional file of a host's DRAM outages (`dram_log`): two lines per outage, from the readings the overview
+    already has. Nothing is written without the key."""
+
+    T = 1797620000.0                    # a wall time; the stamps are local time with its offset from UTC
+
+    @staticmethod
+    def reading(state, read=None, gap=None):
+        return dict(read=read, write=None if read is None else 4500, state=state, gap=gap, watts=87.0, gfx_mhz=2900,
+                    fclk_mhz=1898, uclk_mhz=1000, limits=None, readings=10)
+
+    @staticmethod
+    def lines(path):
+        return [json.loads(line) for line in Path(path).read_text(encoding='utf-8').splitlines()]
+
+    def feed(self, log, readings, start=0, util=97):
+        """One reading per second through the log, written the way RemoteHost writes them."""
+        for index, reading in enumerate(readings):
+            log.write(log.note(reading, util, self.T + start + index))
+
+    def test_an_outage_is_two_lines_with_the_values_of_its_first_second(self):
+        stamp = infra.DramOutages.stamp
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'dram.jsonl')
+            log = infra.DramOutages('GPUBOX', str(path))
+            self.feed(log, [self.reading('zero point')] * 3 + [self.reading('ok', 151234)] * 2)
+            self.assertFalse(path.exists())                             # unknown from the start is no outage
+            self.feed(log, [self.reading('gap', gap=0.42)] * 300, start=5, util=98)
+            lost = self.lines(path)
+            self.assertEqual(lost, [dict(event='lost', host='GPUBOX', at=stamp(self.T + 5), why='late reading',
+                                         gap_s=0.42, last_read_gbs=151.2, last_read_age_s=1.0, gpu_util=98)])
+            self.feed(log, [self.reading('ok', 1800)] * 3, start=305, util=0)   # once per outage, not per second
+            self.assertEqual(self.lines(path), lost + [dict(event='resumed', host='GPUBOX', at=stamp(self.T + 305),
+                                                           lost_at=stamp(self.T + 5), after_s=300.0)])
+            self.assertRegex(lost[0]['at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$')
+            self.feed(log, [self.reading('gap', gap=1.3)], start=308, util=55)  # the next one starts from the new value
+            again = self.lines(path)[-1]
+            self.assertEqual((again['event'], again['gap_s'], again['last_read_gbs'], again['last_read_age_s'],
+                              again['gpu_util']), ('lost', 1.3, 1.8, 1.0, 55))
+            self.assertEqual((len(self.lines(path)), log.failed), (3, 0))
+
+    def test_the_line_says_why_the_reading_was_lost(self):
+        for reading, why in ((self.reading('gap', gap=0.3), 'late reading'), (self.reading('gap'), 'failed reading'),
+                             (self.reading('inconsistent'), 'readings do not fit'),
+                             (self.reading('no reading'), 'no reading')):
+            with tempfile.TemporaryDirectory() as tmp:
+                log = infra.DramOutages('GPUBOX', str(Path(tmp, 'dram.jsonl')))
+                self.feed(log, [self.reading('ok', 90000), reading])
+                line = self.lines(log.path)[0]
+                self.assertEqual((line['why'], line['gap_s']), (why, reading['gap']), why)
+
+    def test_an_outage_ends_with_its_probe(self):
+        stamp = infra.DramOutages.stamp
+        with tempfile.TemporaryDirectory() as tmp:
+            log = infra.DramOutages('GPUBOX', str(Path(tmp, 'dram.jsonl')))
+            self.feed(log, [self.reading('ok', 150000), self.reading('gap', gap=0.4)])
+            # A new probe (after a reconnect) starts without a zero point: the old outage is over, not resumed.
+            self.feed(log, [self.reading('zero point')] * 2, start=40)
+            self.assertEqual(self.lines(log.path)[1], dict(event='ended', host='GPUBOX', at=stamp(self.T + 40),
+                                                           lost_at=stamp(self.T + 1), after_s=39.0,
+                                                           how='probe started anew'))
+            self.feed(log, [self.reading('gap', gap=0.4)], start=42)    # the new probe has known nothing yet
+            self.assertEqual(len(self.lines(log.path)), 2)
+            self.feed(log, [self.reading('ok', 2000), self.reading('gap', gap=0.4)], start=43)
+            log.write(log.close('ended', self.T + 50, how='probe ended'))       # the SSH connection ended
+            ended = self.lines(log.path)[-1]
+            self.assertEqual((ended['event'], ended['how'], ended['after_s']), ('ended', 'probe ended', 6.0))
+            self.assertEqual(log.close('ended', self.T + 51, how='probe ended'), [])    # nothing open, nothing said
+
+    def test_without_a_file_nothing_is_kept_and_a_bad_file_disturbs_nothing(self):
+        log = infra.DramOutages('GPUBOX')
+        self.assertEqual(log.note(self.reading('ok', 150000), 97, self.T), [])
+        self.assertEqual(log.note(self.reading('gap', gap=0.4), 97, self.T + 1), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            log = infra.DramOutages('GPUBOX', tmp)                      # a folder cannot be appended to
+            self.feed(log, [self.reading('ok', 150000), self.reading('gap', gap=0.4)])
+            self.assertEqual(log.failed, 1)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_a_host_keeps_its_outages_where_the_inventory_says(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'hosts.json')
+
+            def hosts(**more):
+                path.write_text(json.dumps(dict(hosts=[dict(dict(name='GPUBOX', ssh='gpubox'), **more)])))
+                return infra.inventory(path)['hosts']
+            self.assertNotIn('dram_log', hosts()[0])
+            Path(tmp, 'logs').mkdir()
+            for value in (7, '', '  ', 'missing/dram.jsonl', 'logs', str(Path(tmp, 'absent', 'dram.jsonl'))):
+                with self.assertRaises(ValueError, msg=value):
+                    hosts(dram_log=value)
+            self.assertEqual(hosts(dram_log=str(Path(tmp, 'logs', 'a.jsonl')))[0]['dram_log'],
+                             str(Path(tmp, 'logs', 'a.jsonl')))
+            config = hosts(dram_log='logs/dram.jsonl')[0]               # relative: beside the inventory
+            target = Path(tmp).resolve() / 'logs' / 'dram.jsonl'
+            self.assertEqual(Path(config['dram_log']), target)
+            host = infra.RemoteHost(config, deck.LlamaCppSource, deck.parse_prometheus)
+            for second, reading in enumerate([self.reading('ok', 151234)] * 2 + [self.reading('gap', gap=0.42)] * 3
+                                             + [self.reading('ok', 1800)]):
+                host.ingest('!second', dict(cpu=4.0, gpu_util=[96], apu=reading), float(second))
+            first, second = self.lines(target)
+            self.assertEqual((first['event'], first['host'], first['gap_s'], first['last_read_gbs'], first['gpu_util']),
+                             ('lost', 'GPUBOX', 0.42, 151.2, 96))
+            self.assertEqual((second['event'], second['lost_at']), ('resumed', first['at']))
+            # A host without the key, and a host without an APU reading, write nothing.
+            plain = infra.RemoteHost(hosts()[0], deck.LlamaCppSource, deck.parse_prometheus)
+            plain.ingest('!second', dict(cpu=4.0, gpu_util=[96], apu=self.reading('ok', 151234)), 0.0)
+            plain.ingest('!second', dict(cpu=4.0, gpu_util=[96], apu=self.reading('gap', gap=0.4)), 1.0)
+            host.ingest('!second', dict(cpu=4.0, gpu_util=[96]), 9.0)
+            self.assertEqual(sorted(p.name for p in Path(tmp).rglob('*') if p.is_file()), ['dram.jsonl', 'hosts.json'])
+            self.assertEqual(len(self.lines(target)), 2)
+
+
 class InferenceListenersTests(unittest.TestCase):
     """host_probe.inference_listeners. scan_listeners (host_probe.py:559) hands it the
     raw output of listening(), i.e. `ss -Hltnp`, whose columns the lines below imitate."""
@@ -1222,6 +2283,11 @@ class ProfileGroupTests(unittest.TestCase):
 
     def screen(self, now):
         return [deck.ANSI.sub('', line) for line in deck.render(self.monitor.snapshot(now), 123, 80)]
+
+    def test_switch_only_marks_the_group_that_contains_the_target(self):
+        self.host.endpoints['Embeddings'].config.update(group='other', profiles={'embed': 'embed.service'})
+        self.units(1, switching=True, target='bulk')
+        self.assertEqual([v['switching'] for v in self.host.view(1)['endpoints']], ['bulk', None, None])
 
     def test_chosen_profile_has_the_leds_and_profiles_at_rest_are_not_named(self):
         self.units(1)
@@ -1341,6 +2407,62 @@ class ProfileGroupTests(unittest.TestCase):
         self.assertEqual(led_fields(lines), 4)
 
 
+class ProbeIsolationTests(unittest.TestCase):
+    LISTING = (
+        'LISTEN 0 80 127.0.0.1:43001 0.0.0.0:* users:(("gufo",pid=11,fd=3))\n'
+        'LISTEN 0 80 127.0.0.1:43002 0.0.0.0:* users:(("llama-server",pid=12,fd=3))\n'
+        'LISTEN 0 80 127.0.0.1:43003 0.0.0.0:* users:(("ollama",pid=13,fd=3))\n')
+
+    def scan(self, **options):
+        # Run one scan synchronously. No worker or system utility is actually started.
+        with patch.object(host_probe, 'hardware', return_value=({}, None)), \
+                patch.object(host_probe, 'listening', return_value=self.LISTING), \
+                patch.object(host_probe.GPUProcessSampler, 'sample', return_value=[]), \
+                patch.object(host_probe, 'print') as output, patch.object(host_probe.threading, 'Thread') as threads, \
+                patch.object(host_probe.time, 'sleep', side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                host_probe.stream(**options)
+        report, = [data for topic, data in (json.loads(call.args[0]) for call in output.call_args_list)
+                   if topic == '!discovery']
+        return report, [c.kwargs for c in threads.call_args_list if c.kwargs['target'].__name__ == 'endpoints_loop']
+
+    def test_one_poll_owner_per_listener_and_explicit_gufo_port(self):
+        report, workers = self.scan(endpoints=[], local_ports=[], include_ollama=False)
+        self.assertEqual([k[0] for k in report['direct']], [43002])
+        self.assertEqual(report['reserved'], [43001, 43003])
+        self.assertEqual([w['args'][1]['port'] for w in workers], [43001])
+        _, workers = self.scan(endpoints=[], local_ports=[43001], include_ollama=False)
+        self.assertFalse(workers)
+        _, workers = self.scan(endpoints=[], include_ollama=False)
+        self.assertEqual([w['args'][1]['port'] for w in workers], [43001, 43002])
+
+    def test_unavailable_or_disabled_gufo_follower_keeps_publishing(self):
+        for error in (FileNotFoundError, PermissionError, None):
+            with self.subTest(error=error):
+                _, (worker,) = self.scan(endpoints=[], local_ports=[], journal_logs=error is not None)
+                stop = worker['args'][2]
+                with patch.object(host_probe, 'poll_endpoint', side_effect=lambda c: dict(health='ok', slots=[])), \
+                        patch.object(host_probe.GufoJournal, 'container', return_value='c'*64), \
+                        patch.object(host_probe.subprocess, 'Popen', side_effect=error) as spawn, \
+                        patch.object(stop, 'wait', side_effect=[False, StopIteration]), \
+                        patch.object(host_probe, 'print') as output:
+                    with self.assertRaises(StopIteration):
+                        worker['target'](*worker['args'])
+                self.assertEqual(spawn.call_count, 2 if error else 0)
+                samples = [json.loads(c.args[0])[1] for c in output.call_args_list]
+                self.assertEqual([s['health'] for s in samples], ['ok', 'ok'])
+                self.assertTrue(all('journal' not in s for s in samples))
+
+    def test_no_sensors_means_no_reads(self):
+        with patch.object(host_probe, 'memory', return_value={}), \
+                patch.object(host_probe, 'cpu_load', return_value=(10, None)), \
+                patch.object(host_probe, 'cpu_thermal') as cpu, patch.object(host_probe, 'amdgpu_devices') as gpu:
+            data, _ = host_probe.hardware(None, include_gpu=False, include_cpu_sensors=False)
+            self.assertEqual(data['cpu'], 10)
+            cpu.assert_not_called()
+            gpu.assert_not_called()
+
+
 class LocalProbeTests(unittest.TestCase):
     """On Linux this computer is read by the probe, started here without SSH (parse_options as main calls it)."""
 
@@ -1394,6 +2516,63 @@ class LocalProbeTests(unittest.TestCase):
         monitor = deck.Monitor(options)
         self.assertFalse(any(h.local for h in monitor.hosts))
         self.assertEqual(monitor.snapshot(1)['hosts'][0]['name'], monitor.host_name)     # the direct block
+
+    def test_local_and_ssh_probes_obey_the_same_disabling_options(self):
+        with self.checkout(self.SAVED), patch.object(deck, 'LINUX', True):
+            opts = deck.parse_options(['--no-gpu', '--no-ollama', '--no-cpu-sensors', '--no-server-log',
+                                       '--no-discover'], saved_inventory=True)
+        monitor = deck.Monitor(opts)
+        self.assertEqual(len(monitor.hosts), 2)
+        for host in monitor.hosts:
+            config = host.probe_options()
+            for key in ('include_gpu', 'include_cpu_sensors', 'include_ollama', 'journal_logs',
+                        'hybrid_logs', 'discover_engine_logs', 'discover'):
+                self.assertFalse(config[key], key)
+
+    def test_local_explicit_paths_and_unassigned_hosts_survive_without_discovery(self):
+        with self.checkout(self.SAVED), patch.object(deck, 'LINUX', True):
+            opts = deck.parse_options(['--no-discover', '--no-ollama', '--llamacpp-url', 'http://localhost:44001/a',
+                                       '--llamacpp-url', 'http://localhost:44001/b',
+                                       '--llamacpp-url', 'http://example.invalid:44001/c'], saved_inventory=True)
+        monitor = deck.Monitor(opts)
+        for source in monitor.sources:
+            source.ingest(1, dict(slots=(200, [dict(id=0, is_processing=False)], None)))
+        local, remote, other = monitor.snapshot(1)['hosts']
+        self.assertEqual([ep['name'] for ep in local['endpoints']], ['localhost:44001/a', 'localhost:44001/b'])
+        self.assertEqual(remote['name'], 'GPUBOX')
+        self.assertEqual([ep['name'] for ep in other['endpoints']], ['example.invalid:44001/c'])
+
+    def test_local_discovery_matches_an_explicit_url_and_retires_missing_owners(self):
+        with self.checkout(), patch.object(deck, 'LINUX', True):
+            opts = deck.parse_options(['--llamacpp-url', 'http://localhost:43002/a', '--no-ollama'], saved_inventory=True)
+        monitor = deck.Monitor(opts)
+        host = monitor.hosts[0]
+        report, _ = ProbeIsolationTests().scan(**host.probe_options())
+        with patch.object(monitor, 'start_sources') as start:
+            host.ingest('!discovery', report, 1)
+            start.assert_called_once_with([])
+            self.assertEqual([s.port for s in monitor.sources], [43002])
+            report['direct'].append([43004, '127.0.0.1', 'llama-server', 14])
+            host.ingest('!discovery', report, 2)
+            self.assertEqual([s.port for s in monitor.sources], [43002, 43004])
+            host.ingest('!discovery', {'available': False}, 3)
+            self.assertEqual(len(monitor.sources), 2)
+            host.ingest('!discovery', dict(report, direct=[]), 4)
+            self.assertEqual([s.port for s in monitor.sources], [43002])
+
+    def test_discovery_can_find_ollama_on_a_builtin_llama_port_without_two_pollers(self):
+        with self.checkout(), patch.object(deck, 'LINUX', True):
+            opts = deck.parse_options([], saved_inventory=True)
+        monitor = deck.Monitor(opts)
+        host = monitor.hosts[0]
+        with patch.object(monitor, 'start_sources'):
+            host.ingest('!discovery', dict(available=True, listeners=[], reserved=[],
+                        direct=[[8080, '127.0.0.1', 'ollama', 52]]), 1)
+            servers = monitor.snapshot(1)['servers']
+            self.assertEqual([s['kind'] for s in servers if s['port'] == 8080], ['Ollama'])
+            host.ingest('!discovery', dict(available=True, listeners=[], reserved=[], direct=[]), 2)
+            servers = monitor.snapshot(2)['servers']
+            self.assertEqual([s['kind'] for s in servers if s['port'] == 8080], ['llama.cpp'])
 
     def test_local_probe_command_has_no_ssh_and_the_same_probe_arguments(self):
         local = self.host(name='BOX', local=True).command('CONFIG')
@@ -1559,6 +2738,69 @@ class ClientReachTests(unittest.TestCase):
         self.assertNotIn(' → ', '\n'.join(deck.infrastructure_frame(dict(snap, hosts=[no_client.view(1)]), 120, 30, {})))
 
 
+class DecodeStartTests(unittest.TestCase):
+    """The first seconds of a decode. A slot LED draws the slot's live rate with every frame; the `decode` row shows
+    the newest one-second sample, as every row of the grid does. A slot that decodes without a rate yet makes that
+    sample unknown: the row then reads — and not 0.0, which would say that nothing is decoding."""
+
+    @staticmethod
+    def host(*slots):
+        gpu = dict(name='AMD Radeon 8060S Graphics', util=97, temp=77, watts=95.0, gtt_used=52 * 2**30,
+                   gtt_total=56 * 2**30, vram_used=2**28, vram_total=2 * 2**30)
+        return dict(name='GPUBOX', platform='Linux', state='', age=0.5, unified_memory=True,
+                    hardware=dict(ram_total=59 * 2**30, ram_available=4 * 2**30, cpu=4.0, gpus=[gpu]),
+                    endpoints=[dict(name='Inference', port=18196,
+                                    slots=[dict(dict(id=index, observed=True), **slot)
+                                           for index, slot in enumerate(slots)])])
+
+    @staticmethod
+    def now(host, label):
+        """The `now` column of one grid row: value and unit."""
+        plain = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(
+            dict(now=9.0, wall_offset=0.0, hosts=[dict(host, endpoints=[])]), 120, 40, {}))).splitlines()
+        return next(line for line in plain if line[2:13].strip() == label).split()[1:3]
+
+    @staticmethod
+    def led(host):
+        return [deck.ANSI.sub('', line) for line in deck.host_led_rows(host, 120, False)]
+
+    def test_a_phase_without_a_rate_is_unknown_not_zero(self):
+        prefill, decode = dict(activity='prefill', prefill_rate=1360.0), dict(activity='decode', decode_rate=34.3)
+        starting, reading = dict(activity='decode', decode_rate=None), dict(activity='prefill', prefill_rate=None)
+        self.assertEqual(infra.slot_rates(self.host(prefill)), (0.0, 1360.0))       # nothing decodes: a true zero
+        self.assertEqual(infra.slot_rates(self.host(decode)), (34.3, 0.0))
+        self.assertEqual(infra.slot_rates(self.host(starting)), (None, 0.0))
+        self.assertEqual(infra.slot_rates(self.host(reading)), (0.0, None))
+        # With a second slot the known rate alone would be too low a sum, so the sum is unknown as well.
+        self.assertEqual(infra.slot_rates(self.host(decode, starting)), (None, 0.0))
+        self.assertEqual(infra.slot_rates(self.host(decode, reading)), (34.3, None))
+        self.assertEqual(infra.slot_rates(self.host(decode, dict(activity='idle', observed=False))), (34.3, 0.0))
+        # Any other phase of a busy slot is counted as before.
+        self.assertEqual(infra.slot_rates(self.host(dict(activity='assigned'))), (0.0, 0.0))
+
+    def test_the_decode_row_reads_unknown_while_the_led_already_shows_a_rate(self):
+        # Observed 2026-12-18: a 57,782-token prefill ended, the slot LED read 33.9 and the row below `0.0 tok/s`.
+        trends = infra.HostTrends()
+        view = self.host(dict(activity='prefill', prefill_rate=1360.0))
+        trends.annotate([view], 10.0)
+        self.assertEqual((self.now(view, 'decode'), self.now(view, 'prefill')), (['0.0', 'tok/s'], ['1360', 'tok/s']))
+        view = self.host(dict(activity='decode', decode_rate=None))     # the first poll that sees the decode
+        trends.annotate([view], 11.0)
+        self.assertEqual((self.now(view, 'decode'), self.now(view, 'prefill')), (['—', 'tok/s'], ['0.0', 'tok/s']))
+        unlit = self.led(view)
+        view = self.host(dict(activity='decode', decode_rate=33.9))     # the next poll gives the slot a rate
+        trends.annotate([view], 11.4)                                   # a frame within the same trend second
+        lit = self.led(view)
+        digits = [deck.ANSI.sub('', line) for line in deck.led_number(33.9, deck.GREEN, False)]
+        self.assertTrue(all(digit in line for digit, line in zip(digits, lit)), lit)   # the LED: the frame's rate
+        self.assertFalse(all(digit in line for digit, line in zip(digits, unlit)))
+        self.assertEqual(self.now(view, 'decode'), ['—', 'tok/s'])      # the row: second 11, when no rate was known
+        self.assertEqual(view['trend']['decode'], [0.0, None])
+        trends.annotate([view], 12.0)                                   # the next second takes the rate
+        self.assertEqual(self.now(view, 'decode'), ['33.9', 'tok/s'])
+        self.assertEqual(view['trend']['decode'], [0.0, None, 33.9])
+
+
 class ObservationFindingsTests(unittest.TestCase):
     """Findings of 2026-12-11 and 12: nothing old, and nothing from another server, is shown as current. Every
     fix keeps the number of rows."""
@@ -1583,8 +2825,8 @@ class ObservationFindingsTests(unittest.TestCase):
         self.units(8)
         self.host.ingest(None, dict(gpus=[dict(temp=64, util=98)], ram_available=13e9, ram_total=59e9), 8)
         self.host.ingest('Inference', no_slots, 8)
-        # Within STALE_SECONDS of the last /slots answer the last slot rows stand in (one failed read is no change).
-        self.assertEqual(remote_rates(self.screen(9)), [['decode', '0.0', 'tok/s'], ['prefill', '0.0', 'tok/s']])
+        # A failed read preserves the layout, but even a previously idle slot is now unknown.
+        self.assertEqual(remote_rates(self.screen(9)), [['decode', '—', 'tok/s'], ['prefill', '—', 'tok/s']])
         self.units(20)
         self.host.ingest(None, dict(gpus=[dict(temp=64, util=98)], ram_available=13e9, ram_total=59e9), 20)
         self.host.ingest('Inference', no_slots, 20)

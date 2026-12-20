@@ -2,7 +2,12 @@
 
 [← README](../README.md)
 
-InferDeck asks the server what it is and does not assume llama.cpp. What is shown depends on what the
+The table below covers ordinary endpoint polling. In [passive hybrid mode](host-overview.md#hybrid-operation-optional)
+the probe reads existing gateway, Gufo and llama.cpp records. Only an explicit Gufo cache mode
+can identify live reuse or a restore from RAM or SSD. A cached token count alone leaves the
+method unknown.
+
+For ordinary endpoints InferDeck asks the server what it is and does not assume llama.cpp. What is shown depends on what the
 engine reports; a value an engine does not report is left out or named as not reported, never shown
 as idle or zero.
 
@@ -11,7 +16,28 @@ as idle or zero.
 | llama.cpp | `build_info` in `/props` | `/slots`: phase, cached, new, output | exact from `/metrics` counter deltas or the server log |
 | NInfer | header `X-NInfer-Version` on every reply | `/slots` for input and cached prefix, `/stats` for phase and progress | polled (`~`); request numbers are InferDeck's own count |
 | Strata, PolyStrata | `service: strata` in `/health` (older: `build_info`) | JSON `/metrics`: phase, progress, cached prefix, output; experts on the GPU. A poll without it (first poll after a reconnect, `/metrics` failed) shows the slot busy without progress and keeps the request number | exact from `/metrics` (`requests`): prompt and decode time, expert share from VRAM, drafts |
+| Basalt 0.9.0 | `basalt` in `/props` build information or the service name in `/health` | Per-slot prompt progress, prefix, generated tokens, context and rate | Counts, prompt time, decode rate and TTFT from JSON `/metrics` |
 | other servers with a bare `/slots` | `build_info` | busy or idle, prompt size | start and end as polled |
+
+### PolyStrata RAM reports on Windows
+
+When the Python listener uses `--config` with an absolute local path ending in `config.json`, InferDeck
+looks for the adjacent `strata.log`. It does not open that configuration file. If the run log lives
+elsewhere, use `--server-log PORT=PATH` with the local PolyStrata port. Use `--no-server-log` to turn
+these notices off. A missing log leaves the normal HTTP readings available.
+
+Only new lines count after attachment. Each engine process starts a fresh count. The host overview
+shows `RAM reports` beside the endpoint. The events panel keeps a single neutral entry for that port
+with the latest reported size and the count. Repeated notices can refer to the same memory.
+[PolyStrata issue 800](https://github.com/simplexai-labs/PolyStrata/issues/800#issuecomment-7812302525)
+documents a change in poly.16. Compare the host's available memory over time to assess actual pressure.
+
+### Basalt on Windows
+
+On Windows, Basalt's Python listener owns the port and its engine child holds the model memory.
+Use the local detail view for the last request's expert and draft figures. An expert hit rate describes
+accesses during that request. It cannot tell you how many experts fit in VRAM. An absent SSD share
+stays unknown. A missing rate is shown as a dash. The API may require authentication.
 
 Verified against llama.cpp b12588 and b12651, NInfer 2026-11-25.3 and PolyStrata v0.2.20-poly.5
 (engine 0.1.66) with read-only captures (`tests/fixtures`). For a Strata server the process line shows
@@ -21,11 +47,18 @@ the engine child (`strata-poly.exe`), which holds the model's memory, not the Py
 
 **Auto**: InferDeck finds the listening port from the running process. **Default port**: it checks a known
 address. **Manual**: you name the endpoint. On Linux, automatic discovery needs a loopback-accessible listener
-whose owning process is visible to the SSH user.
+whose owning process is visible to the user running the probe. On the local Linux computer, the direct
+collectors handle llama.cpp, NInfer and Ollama. Gufo uses the local probe. Either direct URL option
+also works without discovery. The right column below describes the separate SSH probe.
+
+A direct llama.cpp-compatible server must return recognizable slots, properties, engine metrics
+or an engine identifier. A web page, a generic health response or HTTP 404 alone gives
+`unrecognized API`. An unused default address stays out of the overview.
 
 | Engine | Windows, local view | Linux host over SSH |
 | --- | --- | --- |
 | llama.cpp | Auto: `llama-server` | Auto: `llama-server` |
+| Basalt | Auto when a Python listener has a `basalt.exe` child | No dedicated Linux adapter |
 | Strata, PolyStrata | Auto: a Python listener with a `strata.exe` or `strata-poly.exe` child | Manual: configure the port with the `llama.cpp` adapter; the probe reads Strata's JSON `/metrics` |
 | Gufo | no Gufo-specific discovery or journal reader | Auto: `gufo` or `.gufo-wrapped` |
 | NInfer | Auto: `ninfer-serve` | Auto: `ninfer-serve`, through the model-listing adapter |
@@ -37,6 +70,7 @@ whose owning process is visible to the SSH user.
 | Engine and view | While a request runs | After a request |
 | --- | --- | --- |
 | llama.cpp, Windows and Linux | `/slots`: slot state, cached and processed prompt tokens, output progress, context occupancy. Counter changes give the live prefill and decode rates (`~`). | A readable engine log gives the engine's own per-request timings. A `/metrics` counter delta is attached to a request only when it can belong to exactly one; ambiguous deltas stay unused. Otherwise the row comes from polling, with durations marked `~`. |
+| Basalt, Windows | `/slots` gives each active slot its own counters. Prefill uses newly read tokens. A live rate can be missing early in the request. | The ten most recent `/metrics` records can fill gaps between polls. The slot and start time distinguish requests across restarts. |
 | Strata, PolyStrata, Windows and a configured Linux endpoint | JSON `/metrics`: phase, prompt progress, reused prefix, generated tokens. Work running outside the slot list has its own row; per-slot rates appear when the engine lists its slots. | The engine's `requests` records: prompt, reused and output tokens, prefill time, decode rate. |
 | Gufo chat, Linux | `/slots` and `/metrics`: slot progress and counters. The slot LEDs show polling estimates. | With access to the container journal, `src journal` rows carry Gufo's own token counts, prefill and decode rates, server-side time to first token, duration and outcome. |
 | Gufo image, Linux | model identity and readiness | From the container journal: image size, steps, encode, denoise and VAE times, total duration, or the reported error. |

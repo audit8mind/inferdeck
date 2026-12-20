@@ -2,6 +2,11 @@
 
 [← README](../README.md)
 
+The [passive hybrid overview](host-overview.md#hybrid-operation-optional) has separate job
+and completion tables. Press `h` for gateway jobs, `e` for Gufo completions and the same key
+again to return. A `~` on a Swift result marks an inferred match. A blank busy count or a
+dash means that the monitor has no current reading.
+
 ## The detail view at 120 × 30
 
 ![InferDeck 0.4.1 watching PolyStrata at 120 × 30: decoding at 44.6 tok/s, GPU and CPU temperature as LED digits, input split, context, process memory, GPU, system, and nine recent requests with cold and mixed prefills](../evidence/frames/inferdeck-0.4.1-live-polystrata-120x30.svg)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""InferDeck: a compact terminal monitor for local LLM inference on Windows.
+"""InferDeck: a compact terminal monitor for local LLM inference on Linux and Windows.
 
 Shows what a local llama.cpp server is doing (phase, prompt cache reuse, prefill and decode speed,
 context use, recent requests), next to NVIDIA GPU telemetry (NVML), WDDM dedicated and shared GPU
@@ -26,7 +26,7 @@ import time
 import urllib.parse
 from ctypes import byref, c_double, c_int, c_longlong, c_size_t, c_uint, c_ulong, c_ulonglong, c_ushort, c_void_p, c_wchar_p, sizeof
 
-VERSION = '0.7.0'
+VERSION = '0.8.0'
 WINDOWS = sys.platform == 'win32'
 LINUX = sys.platform.startswith('linux')
 if WINDOWS:
@@ -174,6 +174,58 @@ LOG_PATTERNS = dict(
     prompt_time=re.compile(rb'prompt eval time = +([\d.]+) ms / +(\d+) tokens'),
     eval_time=re.compile(rb'^ *eval time = +([\d.]+) ms / +(\d+) tokens'),
     release=re.compile(rb'stop processing: n_tokens = (\d+), truncated = (\d+)'))
+
+
+class PolyPressureLog:
+    """Count new PolyStrata RAM notices. Older builds can repeat the same release.
+    The byte counts are claims by the engine, never an estimate of free Windows RAM."""
+    notice = re.compile(rb'^strata-poly: host RAM pressure \(avail=\d+ MiB < soft_floor=\d+ MiB\): '
+                        rb'released (\d{1,9}) MiB of engine host buffers\s*$')
+
+    def __init__(self, path):
+        self.path = path
+        self.offset = self.identity = None
+        self.partial = b''
+        self.count = 0
+
+    def read(self):
+        """Ignore pre-existing bytes. Keep at most one partial line, never a whole log."""
+        try:
+            if not os.path.isfile(self.path) or os.path.islink(self.path):
+                return None
+            with open(self.path, 'rb') as stream:
+                stat = os.fstat(stream.fileno())
+                identity = stat.st_dev, stat.st_ino
+                if self.offset is None:
+                    self.offset, self.identity = stat.st_size, identity
+                    return None
+                if stat.st_size < self.offset or identity != self.identity:
+                    self.offset, self.identity, self.partial = 0, identity, b''
+                stream.seek(self.offset)
+                chunk = stream.read(128 * 1024)
+                self.offset = stream.tell()
+        except OSError:
+            return None
+        lines = (self.partial + chunk).split(b'\n')
+        self.partial = lines.pop()[:256]
+        last = None
+        for line in lines:
+            match = self.notice.fullmatch(line)
+            if match:
+                self.count += 1
+                last = int(match[1])
+        return (self.count, last) if last is not None else None
+
+
+def poly_run_log(argv):
+    """The standard Windows launcher puts strata.log next to config.json. Never open the config."""
+    for i, arg in enumerate(argv or []):
+        if arg == '--config' and i+1 < len(argv):
+            path = os.path.normpath(argv[i+1])
+            if (os.path.isabs(path) and os.path.basename(path).lower() == 'config.json'
+                    and (not WINDOWS or re.match(r'^[A-Za-z]:\\', path))):
+                return os.path.join(os.path.dirname(path), 'strata.log')
+    return None
 
 
 class LlamaLog:
@@ -383,6 +435,13 @@ def input_bounds(cached, points):
 
 # ---------------------------------------------------------------- llama.cpp slot tracking
 
+def basalt_number(value):
+    """Seconds, rates and timestamps in Basalt's JSON. A missing reading is not zero."""
+    if type(value) in (float, int) and 0 <= value < math.inf:
+        return value
+    return None
+
+
 def slot_values(raw):
     """Typed view of one /slots entry; missing or malformed fields stay None (never 0)."""
     if not isinstance(raw, dict):
@@ -522,6 +581,8 @@ class SlotTracker:
             limit = busy.get('n_predict')
             status = 'limit' if limit and limit > 0 and (busy.get('remain') == 0 or (output or 0) >= limit) else 'done'
         row['status'] = status
+        if busy.get('basalt_start') is not None:
+            row['basalt_start'] = busy['basalt_start']
         row['end_seen'] = end_seen
         row['observed_span'] = now-self.since if busy and self.since is not None else None
         return row
@@ -569,6 +630,8 @@ class SlotAdapter:
             if self.engine is not None:  # another engine on the port: its slot records do not carry over
                 self.requests, self.was_idle, self.previous = {}, {}, None
             self.engine = engine
+        if engine == 'Basalt' and isinstance(stats, list):
+            return self._apply_basalt(parsed, stats)
         if isinstance(stats, dict) and isinstance(stats.get('live'), dict):
             return self._apply_strata(parsed, stats['live'])
         if engine == 'Strata':
@@ -611,6 +674,37 @@ class SlotAdapter:
                 decoded = 0
             values.update(phase=phase, processed=processed, decoded=decoded, occupancy=total+decoded)
         self.previous = current
+        return parsed
+
+    def _apply_basalt(self, parsed, slots):
+        """Basalt 0.9 reports per-slot progress, including the reused prefix in prefill_done.
+        A second request can replace the first without an idle sample, even at the same length."""
+        for values, slot in zip(parsed, slots):
+            key = values['id']
+            request = self.requests.get(key)
+            started = basalt_number(slot.get('started'))
+            values['occupancy'] = as_int(slot.get('ctx_used'))
+            if values['processing'] is not True:
+                if values['processing'] is False:
+                    self.was_idle[key] = True
+                values['task'] = request['task'] if request else None
+                continue
+            if (not request or self.was_idle.get(key) or
+                    (started is not None and request['signature'] not in (None, started))):
+                request = self._start(key, 'basalt')
+            if started is not None:
+                request['signature'] = started
+            self.was_idle[key] = False
+            phase = {'prefill': 'prefill', 'decoding': 'decode'}.get(slot.get('state'), 'busy')
+            total, reused = as_int(slot.get('prompt_tokens')), as_int(slot.get('reused'))
+            done = as_int(slot.get('prefill_done'))
+            processed = done-reused if None not in (done, reused) and done >= reused else None
+            rate = basalt_number(slot.get('tok_s'))
+            values.update(task=request['task'], fresh=request['fresh'], phase=phase, input=total,
+                          processed=processed, cached=reused, decoded=as_int(slot.get('generated')),
+                          n_predict=as_int(slot.get('max_tokens')), basalt_start=request['signature'],
+                          basalt_rate=rate if rate and phase == 'decode' else None,
+                          basalt_ttft=basalt_number(slot.get('ttft_s')))
         return parsed
 
     def _apply_strata(self, parsed, live):
@@ -688,14 +782,38 @@ def loopback_url(url):
     return urllib.parse.urlsplit(url).hostname in ('127.0.0.1', '::1', 'localhost')
 
 
+def direct_url(url):
+    """Validate before starting any collector. These clients only speak HTTP."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise ValueError('invalid server address or port') from None
+    if parts.scheme != 'http':
+        raise ValueError('direct server URLs require http:// (HTTPS is not supported)')
+    if (not parts.hostname or parts.username is not None or port == 0 or parts.netloc.endswith(':')
+            or '?' in url or '#' in url or any(c.isspace() or not c.isprintable() for c in url)
+            or not parts.path.isascii()):
+        raise ValueError('use http://HOST[:PORT][/path] without credentials, query or fragment')
+    return parts
+
+
+def server_url(value):
+    try:
+        direct_url(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    return value.rstrip('/')
+
+
 class HttpClient:
     """GET with one persistent HTTP/1.1 connection per server (no proxy, no per-request setup)."""
 
     CONNECT_TIMEOUT = 2.5
 
     def __init__(self, url):
-        parts = urllib.parse.urlsplit(url)
-        self.host, self.port = parts.hostname or '127.0.0.1', parts.port or 80
+        parts = direct_url(url)
+        self.host, self.port = parts.hostname, parts.port or 80
         self.base = parts.path.rstrip('/')
         self.connection = None
         self.pending_since = None
@@ -760,13 +878,16 @@ class LlamaCppSource:
 
     def __init__(self, url, interval=0.5, log_path=None, events=None):
         self.url = url.rstrip('/')
-        parts = urllib.parse.urlsplit(self.url)
+        parts = direct_url(self.url)
         self.port = parts.port or 80
-        self.label = f'{parts.hostname}:{self.port}'
+        self.label = f'{parts.hostname}:{self.port}{parts.path}'
         self.interval = interval
         self.client = HttpClient(self.url)
         self.emit = events or (lambda now, level, text: None)
         self.log_manual = log_path
+        self.probe_log = None
+        self.pressure_log = self.pressure_event = self.ram_reports = None
+        self.next_pressure = 0.0
         self.log = None
         self.embedding = False           # server started with --embedding(s): its log requests carry no timing lines
         self.state = 'unknown'
@@ -791,6 +912,7 @@ class LlamaCppSource:
         self.adapter = SlotAdapter(previous.count if previous else 0)
         self.stats = None
         self.service = None          # /health "service" (Strata and PolyStrata say "strata")
+        self.basalt_last = {}
         self.strata = None           # last GET /metrics of a Strata server (JSON)
         self.strata_ids = getattr(self, 'strata_ids', None)   # finished requests already in the history; None until first read
         self.trackers = {}
@@ -835,17 +957,35 @@ class LlamaCppSource:
             raw['health'] = (h_status, json_or_none(h_body) if h_body else None, h_error)
             if h_status is None:
                 return raw
-        if now >= self.next_metrics and self.engine != 'Strata':        # Strata's /metrics is JSON, read above
+        # Recheck the server identity as soon as a working slots route disappears.
+        lost_slots = self.slots_status == 'ok' and status is not None and (
+            status != 200 or not isinstance(raw['slots'][1], list) or not raw['slots'][1])
+        check_props = self.props is None or now >= self.next_props or lost_slots
+        if (now >= self.next_metrics or (check_props and status != 200)) and self.engine != 'Strata':
             m_status, m_body, m_error = self.client.get('/metrics', 5.0)
-            raw['metrics'] = (m_status, parse_prometheus(m_body.decode('utf-8', 'replace')) if m_status == 200 else None, m_error)
-        if self.props is None or now >= self.next_props:
+            if m_status == 200 and m_body.lstrip().startswith(b'{'):
+                payload = json_or_none(m_body)
+                if isinstance(payload, dict) and isinstance(payload.get('requests'), list):
+                    # Keep no conversations, paths, system details or model settings.
+                    fields = ('time', 'slot', 'duration_s', 'prompt_tokens', 'reused', 'output_tokens',
+                              'prompt_ms', 'decode_tok_s', 'ttft_s', 'finish', 'hit_rate',
+                              'pcie_share', 'ssd_share', 'drafts_offered', 'drafts_accepted')
+                    raw['request_rows'] = [{k: r[k] for k in fields if type(r.get(k)) in (float, int, str)}
+                                           for r in payload['requests'][:40] if isinstance(r, dict)]
+                raw['metrics'] = (m_status, None, m_error)
+            else:
+                raw['metrics'] = (m_status, parse_prometheus(m_body.decode('utf-8', 'replace')) if m_status == 200 else None, m_error)
+        if check_props:
             p_status, p_body, p_error = self.client.get('/props', 5.0)
             raw['props'] = (p_status, json_or_none(p_body) if p_status == 200 else None, p_error)
             props = raw['props'][1] if isinstance(raw['props'][1], dict) else {}
             if 'health' not in raw and not props.get('build_info'):     # names the service (PolyStrata: no build_info)
                 h_status, h_body, _ = self.client.get('/health', 2.0)
                 raw['health_info'] = json_or_none(h_body) if h_status == 200 else None
-        if self.log is not None and now >= self.next_log:
+        reader = self.pressure_log
+        if reader is not None and now >= self.next_pressure:
+            raw['pressure'] = reader, reader.read()
+        if self.log is not None and not self.probe_log and now >= self.next_log:
             chunks = []
             for _ in range(4):                    # catching up: up to 4 blocks of 2 MiB per poll
                 chunk = self.log.read()
@@ -880,10 +1020,33 @@ class LlamaCppSource:
                 self.client.ninfer_version = None
             self.state, self.error = 'offline', error
             return
+        # A web server can return 404, its home page or generic metrics on every route.
+        # Require engine evidence before claiming it is online, even on a default port.
+        valid_slots = (status == 200 and isinstance(slots, list)
+                       and all(isinstance(row, dict) and type(row.get('id')) is int for row in slots))
+        if not valid_slots:
+            slots = None
+        props = raw.get('props', (None, None))[1]
+        metrics = raw.get('metrics', (None, None))[1]
+        info = raw.get('health_info') or (health and health[1])
+        identified = (any('is_processing' in row or 'n_ctx' in row for row in slots or [])
+                      or raw.get('ninfer_version')
+                      or (isinstance(props, dict) and any(k in props for k in
+                          ('build_info', 'model_alias', 'model_path', 'default_generation_settings', 'total_slots')))
+                      or (metrics and any(k.startswith('llamacpp:') for k in metrics))
+                      or (isinstance(info, dict) and info.get('service') in ('strata', 'basalt')))
+        loading = status == 503 or (health is not None and health[0] == 503)
+        # A transient timeout or a poll between identity checks is not a change of server.
+        known = self.state == 'online' and (status is None or 'props' not in raw)
+        if not (identified or loading or known):
+            if self.state != 'unrecognized API':
+                self._lose_running(now, 'lost')
+                self._reset(now)
+            self.state, self.error = 'unrecognized API', 'no compatible inference response'
+            return
         came_online = self.state not in ('online', 'loading')
         if came_online:
             self._reset(now)
-        loading = status == 503 or (health is not None and health[0] == 503)
         self.state, self.error = ('loading' if loading else 'online'), None
         received = raw.get('slots_received', now)
         if 'props' in raw:
@@ -900,11 +1063,29 @@ class LlamaCppSource:
             self.strata = raw['strata'] if isinstance(raw['strata'], dict) else None
             self.metrics_status = 'ok' if self.strata else 'unavailable (GET /metrics)'
         self._identify(raw)
+        self.last_engine = self.engine
+        if 'pressure' in raw and raw['pressure'][0] is self.pressure_log:
+            self.next_pressure = now+2.0
+            notice = raw['pressure'][1]
+            if notice and self.engine == 'Strata':
+                self.ram_reports, mib = notice
+                self.pressure_event(now, 'info', f'Poly :{self.port} RAM report {mib} MiB (#{self.ram_reports})')
         if came_online:
             self.emit(now, 'info', f'{self.engine} {self.label} ' + ('back online' if self.ever_online else 'online'))
             self.ever_online = True
         if 'stats' in raw:
             self.stats = raw['stats'] if isinstance(raw['stats'], dict) else None
+        if 'engine_log' in raw:
+            facts = raw['engine_log']
+            if facts.get('log_id'):
+                self.set_log(facts['log_id'], None)
+                self.log.state = 'ok'
+                self.log.shared_pool = facts.get('kv_pool')
+                self.embedding = bool(facts.get('embedding'))
+                if facts.get('log_lines'):
+                    self.ingest_log_events(facts['log_lines'], now)
+            else:
+                self.log, self.embedding = None, False
         if 'log' in raw:
             chunks = raw.get('log') or []
             catching_up = bool(chunks) and chunks[-1][1]
@@ -914,8 +1095,9 @@ class LlamaCppSource:
             if any(history for _, history in chunks):
                 self._backfill_history()
         if status == 200 and isinstance(slots, list):
-            self.slots_status, self.slots_at = 'ok', received
             self._slots(received, slots, self.stats if 'stats' in raw else self.strata if 'strata' in raw else None)
+            # A task counter reset inside _slots starts a new tracker with this very sample.
+            self.slots_status, self.slots_at = 'ok', received
             if self.strata:
                 self._strata_history(received)
         elif status in (501, 404):
@@ -929,7 +1111,10 @@ class LlamaCppSource:
         if 'metrics' in raw:                        # fetched after /slots: may already include what /slots showed
             self.next_metrics = now+self.METRICS_EVERY
             m_status, metrics, m_error = raw['metrics']
-            if metrics is not None:
+            if self.engine == 'Basalt' and 'request_rows' in raw:
+                self._basalt_history(received, raw['request_rows'])
+                self.metrics_status = 'ok'
+            elif metrics is not None:
                 self._metrics(now, metrics)
                 self.metrics_status = 'ok'
             else:
@@ -946,6 +1131,8 @@ class LlamaCppSource:
         version = raw.get('ninfer_version')
         if version or build.lower().startswith('ninfer'):
             self.engine, self.engine_version = 'NInfer', version or (words[1] if len(words) > 1 else None)
+        elif (words and words[0].lower() == 'basalt') or (self.service or '').lower() == 'basalt':
+            self.engine, self.engine_version = 'Basalt', words[1] if len(words) > 1 else None
         elif build.lower().startswith(('strata', 'polystrata')):
             self.engine, self.engine_version = 'Strata', ' '.join(words[1:]) or None
         elif (self.service or '').lower() == 'strata':
@@ -954,6 +1141,49 @@ class LlamaCppSource:
             self.engine, self.engine_version = 'Strata', str(version) if version else self.engine_version
         elif build:
             self.engine, self.engine_version = 'llama.cpp', build
+
+    def _basalt_history(self, now, records):
+        """Backfill short requests and replace polling estimates. Basalt restarts its request
+        numbers on reload. Both APIs share the slot and the request's wall-clock start."""
+        existing = {(r['slot'], r['basalt_start']): r for r in self.history if 'basalt_start' in r}
+        active = {(t.id, t.busy_values.get('basalt_start')) for t in self.trackers.values()
+                  if not t.done and t.busy_values}
+        wall = time.time()
+        def ended(r):
+            return (basalt_number(r.get('time')) or 0) + (basalt_number(r.get('duration_s')) or 0)
+
+        # The newest ten also cover requests completed before the monitor opened.
+        recent = sorted(records, key=ended)[-10:]
+        if recent:
+            self.basalt_last = recent[-1]
+        for record in recent:
+            slot, start = as_int(record.get('slot')), basalt_number(record.get('time'))
+            if slot is None or start is None or (slot, start) in active:
+                continue                         # /slots still busy, /metrics already finished
+            row = existing.get((slot, start))
+            if row and row['source'] == 'metrics':
+                continue
+            total, cached = as_int(record.get('prompt_tokens')), as_int(record.get('reused'))
+            new = total-cached if None not in (total, cached) and 0 <= cached <= total else None
+            output = as_int(record.get('output_tokens'))
+            seconds = basalt_number(record.get('duration_s'))
+            ms = basalt_number(record.get('prompt_ms'))
+            rate = basalt_number(record.get('decode_tok_s'))
+            status = {'stop': 'done', 'tool_calls': 'done', 'length': 'limit', 'cancel': 'cancelled',
+                      'cancelled': 'cancelled', 'error': 'error'}.get(record.get('finish'), 'ended')
+            if row is None:
+                self.adapter.count += 1
+                row = dict(task=self.adapter.count, slot=slot, basalt_start=start, n_predict=None)
+                existing[slot, start] = row
+                self.history.appendleft(row)
+            row.update(source='metrics', status=status, input=total, cached=cached, new=new, output=output,
+                       output_exact=output is not None, end_seen=True, server_elapsed=seconds,
+                       end=now-max(0, wall-start-seconds) if seconds is not None else row.get('end'),
+                       ctx_end=total+output if None not in (total, output) else None,
+                       engine_first_token_s=basalt_number(record.get('ttft_s')),
+                       prefill_s=ms/1000 if ms else None, prefill_exact=bool(ms),
+                       prefill_rate=new*1000/ms if new and ms else None,
+                       decode_s=None, decode_rate=rate or None, decode_exact=bool(rate))
 
     def _strata_history(self, now):
         """Finished requests of a Strata server with the engine's own figures (GET /metrics `requests`, newest
@@ -1083,6 +1313,8 @@ class LlamaCppSource:
                 tracker.done = True
 
     def _slots(self, now, slots, stats=None):
+        if self.engine == 'Basalt':
+            slots = stats = [s for s in slots if isinstance(s, dict) and type(s.get('id')) is int]
         parsed = [values for values in map(slot_values, slots) if values is not None]
         for values in parsed:
             tracker = self.trackers.get(values['id'])
@@ -1229,6 +1461,7 @@ class LlamaCppSource:
                     model=model, model_file=model_file, quant=(props.get('model_ftype') or '').split(' ')[0] or None,
                     n_ctx=as_int(settings.get('n_ctx')), total_slots=as_int(props.get('total_slots')),
                     build=props.get('build_info'), slots_status=self.slots_status, metrics_status=self.metrics_status,
+                    embedding=self.embedding,
                     sample_age=None if self.slots_at is None else now-self.slots_at,
                     pending=None if pending is None else time.monotonic()-pending,
                     requests_processing=as_int(metrics.get('llamacpp:requests_processing')),
@@ -1242,9 +1475,20 @@ class LlamaCppSource:
                         path=self.log.path, error=self.log.error,
                         state='no request lines' if self.log.state == 'ok' and self.log.lines >= 20 and not self.log.tasks
                         else self.log.state),
-                    slots_bytes=self.slots_bytes, slots=[], strata=strata)
+                    slots_bytes=self.slots_bytes, slots=[], strata=strata,
+                    ram_reports=self.ram_reports if self.engine == 'Strata' else None,
+                    basalt=self.basalt_last if self.engine == 'Basalt' else None)
+        # Keep the trackers through a short interruption, but hide their live values immediately.
+        live = (self.state == 'online' and self.slots_status == 'ok'
+                and self.slots_at is not None and now - self.slots_at <= 15)
+        if not live:
+            view.update(recent_rates={}, waiting=None)
         for key in sorted(self.trackers, key=lambda k: (k is None, k if isinstance(k, int) else 0)):
-            view['slots'].append(self._slot_view(now, self.trackers[key]))
+            slot = self._slot_view(now, self.trackers[key])
+            if not live:
+                slot = {k: v if k in ('id', 'n_ctx', 'last') else None for k, v in slot.items()}
+                slot.update(phase='no data', activity='no data')
+            view['slots'].append(slot)
         return view
 
     def _slot_view(self, now, tracker):
@@ -1258,7 +1502,7 @@ class LlamaCppSource:
         source = busy if running else values
         cached, processed, decoded = source.get('cached'), source.get('processed'), source.get('decoded')
         remaining, limit = values.get('remain'), values.get('n_predict')
-        decode_rate = tracker.decode.rate(now) if phase == 'decode' else None
+        decode_rate = (source.get('basalt_rate') or tracker.decode.rate(now)) if phase == 'decode' else None
         decode_eta = None
         if (running and values.get('task') is not None and values['task'] == tracker.task
                 and decode_rate is not None and 0 < decode_rate < math.inf
@@ -1307,6 +1551,8 @@ class LlamaCppSource:
             if bounds and bounds[1]-bounds[0] <= 0.03*bounds[1]:  # the logged fractions pin the length to 3 %
                 estimate = (bounds[0]+bounds[1])//2
                 view.update(input=estimate, input_basis='log', input_approx=True, new_total=max(0, estimate-cached))
+        if phase == 'decode' and busy.get('basalt_ttft') is not None:
+            view['ttft'], view['ttft_exact'] = busy['basalt_ttft'], True
         if tracker.since is not None:
             exact = self.exact_prefill.get(tracker.task)
             if record and record.get('start') is not None and self.log.to_mono(record['start']) is not None:
@@ -1344,9 +1590,9 @@ class OllamaSource:
 
     def __init__(self, url, interval=2.0, events=None):
         self.url = url.rstrip('/')
-        parts = urllib.parse.urlsplit(self.url)
+        parts = direct_url(self.url)
         self.port = parts.port or 80
-        self.label = f'{parts.hostname}:{self.port}'
+        self.label = f'{parts.hostname}:{self.port}{parts.path}'
         self.interval = interval
         self.client = HttpClient(self.url)
         self.emit = events or (lambda now, level, text: None)
@@ -1863,6 +2109,10 @@ class Nvml:
             result.append(dict(index=index, name=self.names[index],
                 vram_total=memory.total if have_memory else None, vram_used=memory.used if have_memory else None,
                 util=utilization.gpu if have_util else None, temperature=self._uint(self.lib.nvmlDeviceGetTemperature, handle, 0),
+                # NVML's `utilization.memory`: the share of its sample period in which the GPU's own memory was
+                # read or written. A share of time, not a bandwidth. The overview does not show it (`flow_rows`
+                # says why); it comes with the call that returns `util`, so keeping it costs no call.
+                mem_busy=utilization.memory if have_util else None,
                 power=None if power is None else power/1000, power_limit=None if limit is None else limit/1000,
                 clock_sm=self._uint(self.lib.nvmlDeviceGetClockInfo, handle, 1), slowdown=self.slowdown[index],
                 temp_target=self.limits[index][0], temp_max=self.limits[index][1],
@@ -1889,20 +2139,20 @@ class Nvml:
 # ---------------------------------------------------------------- monitor: state, peaks, events, threads
 
 SERVER_IMAGES = re.compile(r'^(llama-server|ninfer-serve)(\.exe)?$', re.I)     # processes found without configuration
-STRATA_ENGINES = re.compile(r'^strata(-poly)?(\.exe)?$', re.I)                  # Strata's and PolyStrata's engine
+PYTHON_ENGINES = re.compile(r'^(strata(-poly)?|basalt)(\.exe)?$', re.I)
 PYTHON_IMAGES = re.compile(r'^pythonw?[0-9.]*(\.exe)?$', re.I)
 
 
 def strata_engines(listeners, table):
-    """{listener pid: (engine pid, engine image)} for Strata and PolyStrata servers. Their HTTP server is a Python
-    process that owns the port and runs the engine (strata.exe, strata-poly.exe) as its child, which holds the
+    """{listener pid: (engine pid, engine image)} for Strata, PolyStrata and Basalt. Their HTTP server is a Python
+    process that owns the port and runs the engine (strata.exe, strata-poly.exe, basalt.exe) as its child, which holds the
     model's memory; `table` is {pid: (parent pid, image)}."""
     result = {}
     for pid in listeners:
         name = (table.get(pid) or (None, None))[1]
         if not name or not PYTHON_IMAGES.match(name):
             continue
-        children = sorted(child for child, (parent, image) in table.items() if parent == pid and STRATA_ENGINES.match(image or ''))
+        children = sorted(child for child, (parent, image) in table.items() if parent == pid and PYTHON_ENGINES.match(image or ''))
         if children:
             result[pid] = (children[-1], table[children[-1]][1])
     return result
@@ -1932,13 +2182,16 @@ class Monitor:
     def __init__(self, options):
         self.options = options
         self.inventory = getattr(options, 'inventory', None)
+        self.hybrid_only = getattr(options, 'hybrid_only', False)
         self.hosts = []
         self.overview_available = os.path.isfile(os.path.join(os.path.dirname(__file__), 'infrastructure.py'))
+        probe_options = dict(discover=not options.no_discover, read_logs=not options.no_server_log,
+                             include_gpu=not options.no_gpu, include_cpu_sensors=not options.no_cpu_sensors,
+                             include_ollama=not options.no_ollama)
         if self.inventory:
             from infrastructure import RemoteHost
-            self.hosts = [RemoteHost(host, LlamaCppSource, parse_prometheus, not options.no_discover, not options.no_server_log,
-                                     origin=self.inventory['local'])
-                          for host in self.inventory['hosts']]
+            self.hosts = [RemoteHost(host, LlamaCppSource, parse_prometheus, origin=self.inventory['local'],
+                                     **probe_options) for host in self.inventory['hosts']]
         self.host_name = self.inventory['local'] if self.inventory else socket.gethostname()
         # On Linux this computer is read by the probe that serves the SSH hosts, started here without SSH: it knows
         # the engines, journals and GPU readings the direct view does not. It then stands for this computer in the
@@ -1947,8 +2200,7 @@ class Monitor:
         if self.local_probe:
             from infrastructure import RemoteHost
             self.hosts.insert(0, RemoteHost(dict(name=self.host_name, local=True, endpoints=[], discover_engine_logs=True),
-                                            LlamaCppSource, parse_prometheus, not options.no_discover,
-                                            not options.no_server_log))
+                                            LlamaCppSource, parse_prometheus, **probe_options))
         self.host_trends = None
         if self.overview_available:
             from infrastructure import HostTrends
@@ -1967,6 +2219,16 @@ class Monitor:
         # Sources from the built-in default list, as opposed to URLs the user gave: see `quiet` in snapshot().
         self.default_sources = {id(source) for source in self.sources
                                 if getattr(options, 'default_ollama' if isinstance(source, OllamaSource) else 'default_llamacpp', False)}
+        explicit_ports = {s.port for s in self.sources if id(s) not in self.default_sources and loopback_url(s.url)}
+        self.sources = [s for s in self.sources if id(s) not in self.default_sources or s.port not in explicit_ports]
+        self.default_sources.intersection_update(map(id, self.sources))
+        self.reserved_ports = set()
+        self.first_scan = threading.Event()
+        if self.local_probe and not options.no_discover:
+            self.hosts[0].local_ports = sorted(explicit_ports)
+            self.hosts[0].on_listeners = self.local_listeners
+        else:
+            self.first_scan.set()
         self.seen_online = set()
         self.gpus, self.system, self.own, self.gpu_memory = [], {}, {}, {}
         self.processes = {}           # port -> process info
@@ -2192,6 +2454,17 @@ class Monitor:
             self.processes[source.port] = info
             for key in [k for k in self.peaks if k.endswith(str(source.port)) and k.startswith('proc')]:
                 del self.peaks[key]
+            if isinstance(source, LlamaCppSource):
+                source.pressure_log = source.ram_reports = None
+                if (not self.options.no_server_log and engine and
+                        str(info.get('name') or '').lower() in ('strata-poly', 'strata-poly.exe')):
+                    path = (self.options.server_log.get(source.port) or source.log_manual
+                            or poly_run_log((describe(pid) or {}).get('argv') if describe else None))
+                    if path:
+                        source.pressure_log = PolyPressureLog(path)
+                        source.pressure_event = lambda at, level, text, port=source.port: self.event(
+                            at, level, text, key=('poly-ram', port))
+                        source.next_pressure = 0.0
             if pid == old:
                 continue                                 # only the engine child changed
             if old is not None and isinstance(source, LlamaCppSource):
@@ -2222,12 +2495,15 @@ class Monitor:
     # -- threads
 
     def start(self):
-        self.open_devices()
-        self.start_sources(self.sources)
+        if not self.hybrid_only:
+            self.open_devices()
+            self.start_sources(self.sources)
         for host in self.hosts:
             thread = threading.Thread(target=host.run, args=(self.stop,), daemon=True)
             self.threads.append(thread)
             thread.start()
+        if self.hybrid_only:
+            return
         machine = threading.Thread(target=self._machine_loop, name='machine', daemon=True)
         self.threads.append(machine)
         machine.start()
@@ -2240,6 +2516,7 @@ class Monitor:
 
     def shutdown(self, timeout=1.0):
         self.stop.set()
+        self.first_scan.set()
         for host in self.hosts:
             host.close()
         for source in self.sources:
@@ -2247,6 +2524,29 @@ class Monitor:
         deadline = time.monotonic()+timeout
         for thread in self.threads:
             thread.join(max(0.0, deadline-time.monotonic()))
+        # A blocked /slots read can outlast the shutdown deadline. Do not leave a follower behind.
+        for source in self.sources:
+            reader = getattr(source, 'probe_log', None)
+            follower = reader.journal if reader else None
+            if follower is not None and follower.poll() is None:
+                follower.kill()
+
+    def local_listeners(self, now, data):
+        # One local ss scan drives both collectors. Failed scans leave the previous owners intact.
+        if data['available'] and not self.stop.is_set():
+            listeners = data['direct']
+            ports = {port: pid for port, _, _, pid in listeners}
+            names = {pid: process for _, _, process, pid in listeners}
+            addresses = {port: address for port, address, _, _ in listeners}
+            with self.lock:
+                # A known engine can also use a default port intended for a different adapter.
+                self.reserved_ports = set(data['reserved']) | {
+                    s.port for s in self.sources if id(s) in self.default_sources and s.port in ports
+                    and (names[ports[s.port]] == 'ollama') != isinstance(s, OllamaSource)}
+                added = self.discover(now, ports, names, addresses=addresses)
+                self.apply_ports(now, ports, lambda pid: dict(pid=pid, name=names[pid]))
+            self.start_sources(added)
+        self.first_scan.set()
 
     def discover(self, now, ports, names, engines=None, addresses=None):
         """Find inference servers by their process: every known server image that listens on a TCP port gets a
@@ -2263,7 +2563,7 @@ class Monitor:
 
         for source in [s for s in self.sources if getattr(s, 'discovered', False)]:
             owner = ports.get(source.port)
-            if owner is None and source.state != 'offline':
+            if owner is None and source.state != 'offline' and not self.local_probe:
                 continue                       # one listener snapshot can miss a restarting process
             if server(owner) and getattr(source, 'listener_pid', None) == owner:
                 continue
@@ -2274,7 +2574,8 @@ class Monitor:
             rows = [row for row in view.get('history') or [] if row.get('end') is not None]
             if rows:
                 self.retired.pop(source.port, None)
-                self.retired[source.port] = dict(label=view['label'], port=source.port, engine=view.get('engine') or view['kind'],
+                self.retired[source.port] = dict(label=view['label'], port=source.port,
+                                                 engine=getattr(source, 'last_engine', None) or view.get('engine') or view['kind'],
                                                  model=view.get('model'), model_file=view.get('model_file'), history=rows,
                                                  stopped=time.time())
                 while len(self.retired) > 3:
@@ -2283,7 +2584,8 @@ class Monitor:
             self.pids.pop(source.port, None)
             self.engine_pids.pop(source.port, None)
             self.processes.pop(source.port, None)
-        covered = {source.port for source in self.sources if loopback_url(source.url)}
+        covered = {source.port for source in self.sources if loopback_url(source.url)
+                   and not (id(source) in self.default_sources and source.port in self.reserved_ports)}
         added = []
         for port, pid in sorted(ports.items()):
             if port in covered or not server(pid):
@@ -2299,6 +2601,7 @@ class Monitor:
             old = self.retired.pop(port, None)
             if old and hasattr(source, 'history'):
                 source.history.extend(old['history'])          # the new server on this port carries the earlier rows
+                source.adapter.count = max((r['task'] for r in source.history if type(r.get('task')) is int), default=0)
             self.sources.append(source)
             covered.add(port)
             added.append(source)
@@ -2308,10 +2611,40 @@ class Monitor:
 
     def _source_loop(self, source):
         """One thread per server: a closed localhost port costs Windows about two seconds per connect."""
+        default = id(source) in self.default_sources
+        if default:
+            # A Gufo listener can occupy a built-in port. Give the local probe first refusal.
+            self.first_scan.wait(2.5)
+        reader = None
+        if (self.local_probe and isinstance(source, LlamaCppSource) and loopback_url(source.url)
+                and not self.options.no_discover and not self.options.no_server_log and not source.log_manual):
+            from host_probe import EngineLog
+            reader = EngineLog(source.port)
+            source.probe_log = reader
         while not self.stop.is_set() and not getattr(source, 'retired', False):
+            if default and source.port in self.reserved_ports:
+                if reader:
+                    reader.close()
+                if source.state != 'unknown':
+                    source.client.close()
+                    with self.lock:
+                        if isinstance(source, LlamaCppSource):
+                            source._restart(time.monotonic())
+                        else:
+                            source.models = []
+                        source.state = 'unknown'
+                self.stop.wait(.5)
+                continue
             began = time.monotonic()
             try:
                 raw = source.fetch(began)
+                if self.stop.is_set() or getattr(source, 'retired', False):
+                    break
+                if reader:
+                    owner = self.processes.get(source.port) or {}
+                    online = (owner.get('name') == 'llama-server' and raw['slots'][0] == 200
+                              and not any(raw.get(k, (None,))[0] in (401, 403) for k in ('props', 'metrics')))
+                    raw['engine_log'] = reader.sample(online)
                 with self.lock:
                     source.interval = self.interval if isinstance(source, LlamaCppSource) else source.interval
                     now = time.monotonic()
@@ -2321,6 +2654,8 @@ class Monitor:
                 with self.lock:
                     self.fault(time.monotonic(), source.label, error)
             self.stop.wait(max(0.05, source.next_poll(began)-time.monotonic()))
+        if reader:
+            reader.close()
         source.client.close()
         with self.lock:
             self.faults.pop(source.label, None)  # retired: nothing polls it any more
@@ -2354,7 +2689,8 @@ class Monitor:
                 self.apply_memory(now, memory, cpu)
         elif name == 'memory' and sys.platform.startswith('linux') and self.overview_available:
             from host_probe import GPUProcessSampler, hardware
-            memory, self.linux_cpu_sample = hardware(self.linux_cpu_sample, include_gpu=not self.options.no_gpu)
+            memory, self.linux_cpu_sample = hardware(self.linux_cpu_sample, include_gpu=not self.options.no_gpu,
+                                                     include_cpu_sensors=not self.options.no_cpu_sensors)
             if not self.options.no_gpu and os.path.isdir('/dev/dri') and (self.linux_drm_at is None or now-self.linux_drm_at >= 3):
                 if self.linux_drm_sampler is None:
                     self.linux_drm_sampler = GPUProcessSampler()
@@ -2380,7 +2716,8 @@ class Monitor:
             sample = self.counters.sample()
             with self.lock:
                 self.apply_wddm(now, sample)
-        elif name == 'ports' and sys.platform.startswith('linux') and self.overview_available and not self.options.no_discover:
+        elif (name == 'ports' and sys.platform.startswith('linux') and self.overview_available
+              and not self.local_probe and not self.options.no_discover):
             from host_probe import scan_listeners
             listeners = scan_listeners()
             ports = {port: pid for port, _, _, pid in listeners}
@@ -2411,6 +2748,9 @@ class Monitor:
                 engine = (self.engines.get(pid) or (None, None))[0]
                 if port in {s.port for s in self.sources} and (known.get(port) != pid or known_engines.get(port) != engine):
                     targets[engine or pid] = None
+                    if (engine and not self.options.no_server_log and
+                            self.engines[pid][1].lower() in ('strata-poly', 'strata-poly.exe')):
+                        targets[pid] = None          # config file location on the listening Python process
             details = {pid: self.windows.process(pid, details=True) for pid in targets}
             with self.lock:
                 self.apply_ports(now, ports, lambda pid: details.get(pid) or dict(pid=pid), self.engines)
@@ -2431,8 +2771,9 @@ class Monitor:
     def snapshot(self, now=None):
         now = time.monotonic() if now is None else now
         with self.lock:
-            servers = [source.view(now) for source in self.sources]
-            for source, view in zip(self.sources, servers):
+            visible = [s for s in self.sources if id(s) not in self.default_sources or s.port not in self.reserved_ports]
+            servers = [source.view(now) for source in visible]
+            for source, view in zip(visible, servers):
                 view['local_machine'] = loopback_url(source.url) and not getattr(source, 'forwarded', False)
                 if view['state'] in ('online', 'loading', 'access denied'):
                     self.seen_online.add(id(source))
@@ -2479,8 +2820,18 @@ class Monitor:
                         cpu=cpu)
             if self.overview_available:
                 from infrastructure import direct_hosts
-                direct = [] if self.local_probe else direct_hosts(self.host_name, snap)
-                snap['hosts'] = direct + [host.view(now) for host in self.hosts]
+                snap['hybrid_only'] = self.hybrid_only
+                direct = [] if self.hybrid_only else direct_hosts(self.host_name, snap)
+                hosts = [host.view(now) for host in self.hosts]
+                if self.local_probe:
+                    local = direct.pop(0)
+                    host = hosts[0]
+                    host['endpoints'] = local['endpoints'] + host['endpoints']
+                    host.update(candidates=local['candidates'], discover=local['discover'])
+                    if snap['gpu_at'] is not None and now - snap['gpu_at'] <= 15 and gpus:
+                        hw = host['hardware']
+                        host['hardware'] = dict(hw, gpus=list(hw.get('gpus', [])) + gpus)
+                snap['hosts'] = (hosts + direct) if self.local_probe else (direct + hosts)
                 self.host_trends.annotate(snap['hosts'], now)
             return snap
 
@@ -2702,7 +3053,8 @@ class DemoMonitor(Monitor):
         temp = int(round(60+(4 if phase == 'prefill' else 1 if phase == 'decode' else -6)+hot+self.rng.random()))
         power = {'prefill': 52, 'decode': 41}.get(phase, 9)+self.rng.random()*4
         return dict(index=0, name='NVIDIA GeForce NVIDIA GPU', vram_total=int(8.0*GIB), vram_used=int(6.85*GIB),
-                    util=max(0, util), temperature=temp, power=power, power_limit=85.0, clock_sm=2760 if phase != 'idle' else 600,
+                    util=max(0, util), temperature=temp, power=power, power_limit=85.0,
+                    clock_sm=2760 if phase != 'idle' else 600,
                     slowdown=102, temp_target=87, temp_max=89, throttle=['power cap'] if phase == 'prefill' else [])
 
     def start(self):
@@ -2982,7 +3334,103 @@ def grid_text(label, now, cells, detail=''):
     return text + (f'   {detail}' if detail else '')
 
 
-ENGINE_NAMES = {'gufo': 'Gufo', 'strata': 'Strata', 'ninfer': 'NInfer', 'ollama': 'Ollama', 'polystrata': 'PolyStrata'}
+ENGINE_NAMES = {'gufo': 'Gufo', 'strata': 'Strata', 'ninfer': 'NInfer', 'ollama': 'Ollama', 'polystrata': 'PolyStrata', 'basalt': 'Basalt'}
+
+# The firmware limits of an AMD APU by their counter (`throttle_residency_*` in amdgpu's gpu_metrics): the package
+# power limits (sustained, slow and fast average) and the temperature limits.
+APU_LIMIT_NAMES = dict(spl='SoC power (SPL)', sppt='SoC power (sPPT)', fppt='SoC power (fPPT)',
+                       thm_core='CPU temperature', thm_gfx='GPU temperature', thm_soc='SoC temperature',
+                       prochot='PROCHOT')
+# Why a host's memory bandwidth is not known right now. It is then shown as unknown, never estimated.
+FLOW_UNKNOWN = {'zero point': 'unknown: needs 1 s of GPU idle as zero point',
+                'gap': 'unknown: a reading failed, needs 1 s of GPU idle',
+                'inconsistent': 'unknown: readings do not fit, needs 1 s of GPU idle',
+                'no reading': 'no reading'}
+DRAM_WRAP_GBS = 65.536          # lowest full scale of the DRAM graph while a host has shown less
+# The clocks of an AMD APU beside the GPU's, by the probe's field: label and the key in a host's `flow`.
+APU_CLOCKS = (('uclk_mhz', 'MCLK', 'memory_clock'), ('fclk_mhz', 'FCLK', 'fabric_clock'))
+
+
+def flow_unknown_text(state, gap=None):
+    """Why the memory bandwidth is unknown. After a late reading the text says how long the host went without one
+    (`no reading for 0.42 s`): the chain of readings broke there, and the length is what tells a short stall of
+    the probe from a long one. A break without a length is a reading that failed."""
+    if state == 'gap' and gap is not None:
+        length = f'{gap:.2f}' if gap < 9.995 else f'{gap:.1f}' if gap < 99.95 else f'{gap:.0f}'
+        return f'unknown: no reading for {length} s, needs 1 s of GPU idle'
+    return FLOW_UNKNOWN.get(state, 'unknown')
+
+
+def clocks_text(flow):
+    """`GFX 2.88  MCLK 1.00  FCLK 1.69 GHz`: the GPU's clock, then the memory and the fabric clock of an APU that
+    reports them, in one unit named once. All three are the reading of now.
+
+    The memory clock says whether the memory runs at its highest level, the fabric clock moves with the load. A
+    host that has never reported the two shows the GPU's clock alone (`GFX 2.88 GHz`); one that has keeps their
+    place and reads — for a missing value."""
+    def ghz(value):
+        return '—' if value is None else f'{value / 1000:.2f}'
+    parts = [f'GFX {ghz(flow.get("clock"))}']
+    seen = flow.get('clocks_seen') or ()
+    parts += [f'{label} {ghz(flow.get(key))}' for field, label, key in APU_CLOCKS if field in seen]
+    return '  '.join(parts) + ' GHz'
+
+
+def per_token_text(per_token):
+    """`1.33 GB/tok (5 s)`: the figure with the seconds it covers, and the number of decoding requests when more
+    than one shared the bandwidth (`(5 s, 2 decoding)`). Or `— GB/tok` with the reason the figure cannot be given.
+
+    The seconds are named because the values in the `now` column are the last second's: dividing `DRAM` by `decode`
+    there gives another number than this figure."""
+    if not per_token or per_token.get('decoding') is None:
+        return f'{"—":>5} GB/tok'
+    if per_token.get('value') is None:
+        return f'{"—":>5} GB/tok' + (f' ({per_token["why"]})' if per_token.get('why') else '')
+    low, high = per_token['decoding']
+    notes = [f'{per_token["window"]} s'] if per_token.get('window') else []
+    if high > 1:
+        notes.append(f'{low} decoding' if low == high else f'{low}–{high} decoding')
+    return f'{per_token["value"]:>5.2f} GB/tok' + (f' ({", ".join(notes)})' if notes else '')
+
+
+def flow_rows(host, trend, graph):
+    """The two rows that stand under decode and prefill on the same seconds: memory traffic and limit.
+
+    Only an AMD APU has them: it reports the DRAM read bandwidth of the whole SoC (CPU and GPU, one memory) and
+    the share of each second at a firmware limit. A value that cannot be reconstructed reads — with the reason
+    beside it.
+
+    An NVML host gets neither row. Each platform shows the readings that say most there; the same rows on every
+    host are not a goal. NVML's memory utilisation is a share of time, not a bandwidth, and read about as high on
+    an idle GPU as during prefill. Its two sources for time at a limit contradicted each other under load (RTX
+    5060 Laptop, driver 617.71): the counters ran while the GPU idled and stood under load, the throttle reasons
+    said the opposite. What an NVML GPU does show is the power limit its driver enforces, beside the draw in the
+    GPU row (`power_text`). See "NVIDIA GPU" in docs/host-overview.md."""
+    flow = host.get('flow')
+    if not flow:
+        return []
+    values = trend.get('mem') or []
+    now = values[-1] if values else None
+    limits = trend.get('limit') or []
+    limit = limits[-1] if limits else None
+    # The window draws several frames per second; the share and the limit's name are both the last trend second's.
+    # The reading of now can already say 0 % or be stale, and its name would not fit the share shown.
+    names = trend.get('limit_by') or []
+    limit_by = names[-1] if names else None
+    ceiling = flow.get('ceiling')
+    top = ceiling or max(flow.get('peak') or 0.0, DRAM_WRAP_GBS)
+    if now is None:
+        detail = GREY + flow_unknown_text(flow.get('state'), flow.get('gap')) + RESET
+    else:
+        scale = f'{100 * now / ceiling:>3.0f}% of {ceiling:.0f}' if ceiling else f'peak {flow.get("peak") or now:>3.0f}'
+        write = '—' if flow.get('write') is None else f'{flow["write"]:.1f}'
+        detail = f'{scale}   write {write:>4}   {per_token_text(flow.get("per_token"))}'
+    rows = [grid_text('DRAM', '—' if now is None else f'{now:.0f} GB/s', spark(values, graph, CYAN, top), detail)]
+    which = '—' if limit is None else (APU_LIMIT_NAMES.get(limit_by, limit_by) or '—') if limit else 'no limit'
+    # The SoC's power of the same second is in the GPU row; here are the clocks the limit acts on.
+    detail = f'{which:<16}   {clocks_text(flow)}' if limit is not None else GREY + 'no reading' + RESET
+    rows.append(grid_text('limit', '—' if limit is None else f'{limit:.0f}%', spark(limits, graph, GOLD, 100), detail))
+    return rows
 
 
 def short_gpu_name(name):
@@ -2996,11 +3444,31 @@ def short_gpu_name(name):
     return name
 
 
+def power_text(watts, limit, limit_known, prefix=''):
+    """The power beside a GPU's name: `64.5 W`, or `64.5 / 65.8 W` for a GPU that reports the limit its driver
+    enforces right now (NVML). On an APU the reading is the whole SoC's, CPU included, and keeps that name as
+    `prefix`.
+
+    The enforced limit moves under load (an RTX 5060 Laptop: 75 W while idle, about 66 W while decoding), so the
+    pair says whether the GPU runs at its limit. NVML averages the draw over a second and reports the limit of the
+    moment, so the draw can read above the limit; both are shown as read. A GPU that has reported a limit
+    (`limit_known`) keeps the place and reads — for the value that is missing; one that never has shows the draw
+    alone. Without either value there is no text."""
+    limit = limit or None                       # 0 W is not a limit
+    if watts is None and limit is None:
+        return ''
+    text = prefix + ('—' if watts is None else f'{watts:.1f}')
+    if limit is not None or limit_known:
+        text += ' / ' + ('—' if limit is None else f'{limit:.1f}')
+    return text + ' W'
+
+
 def host_grid(frame, host, trend, width, wall_offset=0.0):
     """A host's readings in one grid: name, the value now, the last N seconds or a capacity bar, details.
 
     Every graph shows the same one-second samples in the same columns, so a drop in decode can be read against
-    GPU, CPU and I/O stalls of the same seconds; the value now is the graph's newest sample. Capacity bars all
+    GPU, memory traffic, limit, CPU and I/O stalls of the same seconds; the value now is the graph's newest
+    sample. Decode, prefill, memory traffic and limit stand under each other. Capacity bars all
     show the used share, the available amount is beside them. Temperatures are in the LED digits. Rows keep their
     place; a missing value reads —."""
     hw = host.get('hardware') or {}
@@ -3026,19 +3494,34 @@ def host_grid(frame, host, trend, width, wall_offset=0.0):
     for index, gpu in enumerate(gpus or [{}]):
         device = short_gpu_name(gpu.get('name')) or ('AMDGPU ' + gpu['device'] if gpu.get('device') else '')
         watts = gpu['watts'] if gpu.get('watts') is not None else gpu.get('power')    # Linux probe / NVML
+        flow = host.get('flow') or {}
+        if index == 0 and flow.get('watts') is not None:
+            watts = flow['watts']               # the same sensor, read every second with the limit counters
         # On an APU the reading is the whole SoC's (CPU included), so it keeps its name; a GPU's own is just watts.
-        power = f'{"SoC " if host.get("unified_memory") else ""}{watts:.1f} W' if watts is not None else ''
+        power = power_text(watts, gpu.get('power_limit'), index in (host.get('power_limit_seen') or ()),
+                           'SoC ' if host.get('unified_memory') else '')
         detail = '   '.join(filter(None, (power, device)))
         if index == 0:
             values, now = latest('util')
             frame.add(3, grid_text('GPU', share(now), spark(values, graph, CYAN, 100), detail))
         else:                                   # further GPUs: the value now, no history
             frame.add(3, grid_text(f'GPU{index}', share(gpu.get('util')), empty, detail))
+    if (host.get('hybrid') or {}).get('passive'):
+        for key, name in [('available', 'Available'), ('swap_free', 'Swap free')]:
+            values, now = latest(key)
+            value = '—' if now is None else f'{now/1024:.2f} GiB'
+            frame.add(2.8, grid_text(name, value, spark(values, graph, CYAN)))
+        values, now = latest('psi_full')
+        frame.add(2.8, grid_text('PSI full', share(now, 2), spark(values, graph, YELLOW, 100),
+                                'memory stalls, rolling 10 s'))
+    else:
+        for key, colour in (('decode', GREEN), ('prefill', YELLOW)):
+            values, now = latest(key)
+            frame.add(3.5, grid_text(key, f'{rate_text(now)} tok/s', spark(values, graph, colour)))
+    for row in flow_rows(host, trend, graph):
+        frame.add(3.5, row)
     values, now = latest('cpu')
     frame.add(3, grid_text('CPU', share(now), spark(values, graph, BLUE, 100)))
-    for key, colour in (('decode', GREEN), ('prefill', YELLOW)):
-        values, now = latest(key)
-        frame.add(3.5, grid_text(key, f'{rate_text(now)} tok/s', spark(values, graph, colour)))
     storage = host.get('storage')
     named = storage or host.get('storage_last') or {}
     if host.get('storage_seen'):
@@ -3075,7 +3558,7 @@ def host_grid(frame, host, trend, width, wall_offset=0.0):
     used = total - available if total is not None and available is not None else None
     detail = f'/ {gib(total)} GiB   avail {reserve_colour(available)}{gib(available)} GiB{RESET}'
     low = trend.get('ram_low')
-    if low is not None:
+    if low is not None and (width >= 96 or not (host.get('hybrid') or {}).get('passive')):
         # The lowest available RAM since InferDeck started (or `r`), with the time it was seen.
         detail += f'   min {reserve_colour(low[0])}{gib(low[0])} GiB{RESET} {GREY}{clock(low[1] + wall_offset)[:5]}{RESET}'
     frame.add(3, grid_text('RAM', f'{gib(used)} GiB', capacity(used, total), detail))
@@ -3316,6 +3799,237 @@ def mark_boundaries(recent, rows, boundaries, wall_offset, limit):
     return marked
 
 
+def hybrid_seconds(ms):
+    return '—' if ms is None else f'{ms/1000:.3f}s'
+
+
+def hybrid_wait(row):
+    if 'wait_until_rejected' in row:
+        return '~' + hybrid_seconds(row['wait_until_rejected'])
+    return hybrid_seconds(row.get('queuedMs'))
+
+
+def hybrid_reason(row):
+    if not row:
+        return '—'
+    cause = row.get('reason') or 'HTTP error'
+    details = [f'{name} -{row[key]} MiB' for key, name in
+               [('ram_missing', 'RAM'), ('freeGtt_missing', 'GTT')] if row.get(key)]
+    return '  '.join([cause, row['stage']] + details)
+
+
+def hybrid_pressure(data):
+    def value(k, digits=1):
+        return '—' if k not in data else f'{data[k]:.{digits}f}'
+    return (f"swap in/out {value('swap_in_mib')}/{value('swap_out_mib')} MiB  "
+            f"PSI some/full {value('some_pct', 2)}/{value('full_pct', 2)}%  "
+            f"in {value('seconds')}s")
+
+
+def hybrid_cache(engine):
+    return {'live': 'live', 'ram': 'restore RAM', 'disk': 'restore SSD',
+            'prefill': 'full prefill'}.get(engine.get('reuse'), '—')
+
+
+def hybrid_job(row, width, previous=False):
+    engine = row.get('engine', {})
+    status = row.get('status', '—')
+    marker = '*' if previous else ' '
+    title = (f" {marker}{clock(row['ended']/1000)} {row['kind'].capitalize():<7} #{row['id']:<4} "
+             f"{status:>3} {hybrid_wait(row):>9}")
+    if 'reason' in row or status != 200:
+        reason = hybrid_reason(row)
+        if len(title) + len(reason) + 2 > width:
+            reason = reason.replace('insufficient_memory', 'memory')
+        return f"{title}  {YELLOW}{reason}{RESET}"
+    if not engine:
+        return f'{title}  {GREY}—{RESET}'
+    mark = '~' if row.get('inferred') else ' '
+    tokens = f"{tok(engine.get('prompt_tokens')):>8} {tok(engine.get('generated_tokens')):>6}"
+    cache = f"{hybrid_cache(engine):<12} {tok(engine.get('cached_tokens')):>8}"
+    result = f"{title} {mark}{tokens} {cache}"
+    for field, size in [(tok(engine.get('prefill_tokens')), 8), (rate_text(engine.get('prefill_tps')), 7),
+                        (rate_text(engine.get('decode_tps')), 6), (rate_text(engine.get('ttft_ms')), 7)]:
+        if len(result) + 1 + size > width:
+            break
+        result += f' {field:>{size}}'
+    return result
+
+
+def after_recovery(rows, cycle):
+    if not cycle or 'recovered' not in cycle['times']:
+        return '—'
+    after = cycle['times']['recovered']
+    following = sorted((j for j in rows if j['run'] == cycle['run'] and j['id'] != cycle['id']
+                        and j['times'].get('selected', -1) >= after),
+                       key=lambda j: (j['times']['selected'], j['id']))
+    parts = []
+    for row in following[:2]:
+        if row['kind'] != 'swift':
+            break
+        # Suppress the first-follow-up claim if a bounded history has lost intermediate jobs.
+        if row['id'] != cycle['id'] + 1 + len(parts):
+            break
+        engine = row.get('engine') or {}
+        prefix = hybrid_cache(engine)
+        cache = f"~{prefix} {tok(engine.get('cached_tokens'))}" if engine else '—'
+        parts.append(f"#{row['id']} {cache}  wait {hybrid_wait(row)}")
+    return '   '.join(parts) or '—'
+
+
+def hybrid_panel(frame, hybrid, width):
+    live, rows = hybrid['live'] or {}, hybrid['rows']
+    pending, active = live.get('pending'), live.get('active')
+    state = live.get('state', '—')
+    main = {True: 'FROZEN', False: 'THAWED'}.get(live.get('frozen'), '—')
+    swift = [job for job in active or [] if job['kind'] == 'swift']
+    child = next((j for j in active or [] if j['kind'] == 'glimmer'), None)
+    caps = '  '.join(f'#{i} {tok(n)}' for i, n in enumerate(hybrid['caps'])) or '—'
+    if live.get('failure'):
+        state += ' ' + live['failure']
+    if not live:
+        state = '—   no fresh gateway log'
+    colour = YELLOW if state in ('LOG GAP', 'CLOSED') or live.get('failure') else CYAN
+    def label(name, text, priority=2):
+        frame.add(priority, f'  {BOLD}{name:<10}{RESET}{text}')
+    def task(job):
+        return f"#{job['id']} {hybrid_seconds(job['elapsed'])}"
+    queue = '—' if pending is None else str(len(pending))
+    waiting = '   '.join(j['kind'].capitalize() + ' ' + task(j) for j in (pending or [])[:3])
+    port = f":{live['port']} " if 'port' in live else ''
+    label('Gateway', f'{port}{colour}{state}{RESET}   queue {queue}   {waiting}')
+    label('Swift', f'{main}   slots  {caps}   configured tokens')
+    admitted = '—' if active is None else str(len(swift))
+    details = '   '.join(f"{task(j)}  wait {hybrid_wait(j)}" for j in swift)
+    label('Admitted', f"Swift {admitted}   {details}")
+    stage = '—' if active is None else 'no active job'
+    if child:
+        phase = {'glimmer': 'FORWARD', 'spawn': 'LOADING'}.get(child['phase'], child['phase'].upper())
+        if child['phase'] == 'glimmer' and child.get('engine_phase'):
+            phase += ' / ' + child['engine_phase'].upper()
+        reaped = '   reaped' if child['reaped'] else ''
+        stage = (f"#{child['id']}   {CYAN}{phase}{RESET} {hybrid_seconds(child['phase_ms'])}"
+                 f"   wait {hybrid_wait(child)}{reaped}")
+    label('Glimmer', stage)
+    change = live.get('change', {})
+    pressure = hybrid_pressure(change)
+    label('Memory', pressure, 2.1)
+    special = [j for j in rows if j['kind'] == 'glimmer']
+    cycle = next((j for j in special if 'spawn' in j['times']), None)
+    rejected = next((j for j in special if 'reason' in j or j.get('status', 200) != 200), None)
+    line = times = footprint = '—'
+    def job_number(job):
+        return ('*' if job['run'] != live.get('run') else '') + '#' + str(job['id'])
+    if cycle:
+        t = cycle['times']
+        engine = cycle.get('engine', {})
+        def elapsed(field):
+            return hybrid_seconds(cycle.get(field))
+        reaped = 'reaped' if 'reaped' in t else 'exit unconfirmed'
+        recovered = 'recovered' if 'recovered' in t else 'recovery unconfirmed'
+        line = (f"{job_number(cycle)}  {cycle.get('status', '—')}   load {elapsed('load')}   "
+                f"engine {hybrid_seconds(engine.get('duration_ms'))}   unload {elapsed('unload')}  {reaped}")
+        if width >= 110:
+            line += f"   in {tok(engine.get('prompt_tokens'))}  out {tok(engine.get('generated_tokens'))}"
+        times = (f"freeze {elapsed('pause')}   thaw to {recovered} {elapsed('resume')}"
+                 f"   forward {elapsed('forward')}")
+        if width >= 100:
+            times += f"   wait {hybrid_wait(cycle)}"
+        low = '—' if 'low' not in cycle else f"{cycle['low']/1024:.2f} GiB"
+        footprint = f"min avail {low}"
+        if cycle['memory']:
+            summary = hybrid_pressure(cycle['memory'])
+            if width < 110:
+                summary = summary.replace('swap in/out', 'in/out').replace('PSI some/full', 'PSI').split('  in ')[0]
+            footprint += '   ' + summary
+        else:
+            levels = [tok(cycle.get(field + '_ram')) for field in ('frozen', 'ready', 'recovered')]
+            footprint += '   MiB freeze/ready/recovered ' + '/'.join(levels)
+    label('Last load', line, 2.1)
+    label('Swift', times, 2.2)
+    label('Host', footprint, 3.1)
+    label('Next jobs', after_recovery(rows, cycle), 2.25)
+    failure = '—' if not rejected else (f"{job_number(rejected)}  {rejected.get('status', '—')}  "
+                                         f"{hybrid_reason(rejected)}  wait {hybrid_wait(rejected)}")
+    label('Last fail', failure, 2.1)
+    header = '  End      Model   Job   HTTP   GW wait     Input    Out Prefix         Cached'
+    for column in ('    Fresh', '     P/s', '    D/s', ' TTFT ms'):
+        if len(header + column) > width:
+            break
+        header += column
+    frame.add(2.3, GREY + header + RESET)
+    for i in range(8):
+        line = hybrid_job(rows[i], width, rows[i]['run'] != live.get('run')) if i < len(rows) else ''
+        frame.add(2.4 + i * .35, line)
+    legend = 'P/s fresh prefill   D/s decode   TTFT engine' if width >= 110 else 'h for details'
+    previous = sum(1 for row in rows if row['run'] != live.get('run'))
+    note = f'   * prior jobs {previous}' if previous else ''
+    if hybrid.get('archive_missing'):
+        note += '   archive unavailable'
+    frame.add(2.35, f"  {GREY}~ time match   {legend}   unmatched {len(hybrid['unmatched'])}{note}{RESET}")
+
+
+def hybrid_engines(hybrid):
+    """Keep both simultaneous finishes readable even if neither can be attached to a job."""
+    records = [(e, 'unmatched') for e in hybrid['unmatched']]
+    records.extend((j['engine'], f"~#{j['id']}") for j in hybrid['rows'] if j.get('inferred'))
+    return sorted(records, key=lambda item: -item[0]['ms'])
+
+
+def engine_journal(frame, hybrid, page):
+    records = hybrid_engines(hybrid)
+    pages = max(1, (len(records)+5)//6)
+    page = min(page, pages-1)
+    frame.add(1, f'  {CYAN}Gufo {page+1}/{pages}{RESET}   [ older   ] newer    ~ time match   times in ms')
+    for e, match in records[page*6:page*6+6]:
+        frame.add(2, f"  {BOLD}{clock(e['ms']/1000)}  {e['request']:<9}{RESET} {match:<10}  "
+                  f"{hybrid_cache(e):<12}  {tok(e.get('cached_tokens'))} / {tok(e.get('prompt_tokens'))} cached")
+        frame.add(2, f"    fresh {tok(e.get('prefill_tokens'))} at {rate_text(e.get('prefill_tps'))} tok/s"
+                  f"   out {tok(e.get('generated_tokens'))} at {rate_text(e.get('decode_tps'))} tok/s")
+        frame.add(2, f"    queue {e.get('queue_ms', '—')}   TTFT {e.get('ttft_ms', '—')}   "
+                  f"restore {e.get('cache_restore_ms', '—')}   batch {e.get('batch_width', '—')}")
+    if not records:
+        frame.add(2, '  No Gufo completion in this window')
+
+
+def hybrid_journal(frame, hybrid, page, width):
+    """Keep job identity, gateway time and engine time separate, including on narrow terminals."""
+    rows = hybrid['rows']
+    pages = max(1, (len(rows) + 3) // 4)
+    page = min(page, pages - 1)
+    frame.add(1, f'  {CYAN}Jobs {page+1}/{pages}{RESET}    [ older   ] newer     ~ time match   times in ms')
+    for i, row in enumerate(rows[page*4:page*4+4]):
+        priority = 1.1 + i * .1
+        def add(text):
+            frame.add(priority, '    ' + text)
+        engine = row.get('engine', {})
+        run = datetime.datetime.fromtimestamp(row['run']/1000).strftime('%m-%d %H:%M:%S')
+        frame.add(priority, f"  {BOLD}{row['kind'].capitalize()} #{row['id']}{RESET}  "
+                  f"{clock(row['ended']/1000)}  HTTP {row.get('status', '—')}  "
+                  f"wait {hybrid_wait(row)}  total {hybrid_seconds(row.get('totalMs'))}  run {run}")
+        if row.get('reason'):
+            add(YELLOW + hybrid_reason(row) + RESET)
+        if row['kind'] == 'glimmer':
+            def spans(*fields):
+                return '  '.join(f'{key} {hybrid_seconds(row.get(key))}' for key in fields)
+            add(spans('load', 'forward', 'unload') + ('  reaped' if 'reaped' in row['times'] else ''))
+            add(spans('pause', 'resume') + f"  min available {tok(row.get('low'))} MiB")
+            add(hybrid_pressure(row['memory']))
+        if engine:
+            src = '~' + engine['request'] if row.get('inferred') else 'timings'
+            add(f"{src}  input {tok(engine.get('prompt_tokens'))}  {hybrid_cache(engine)} "
+                f"{tok(engine.get('cached_tokens'))}  fresh {tok(engine.get('prefill_tokens'))}  "
+                f"out {tok(engine.get('generated_tokens'))}")
+            add(f"prefill {rate_text(engine.get('prefill_tps'))} tok/s   decode {rate_text(engine.get('decode_tps'))}"
+                f" tok/s   engine {engine.get('duration_ms', '—')} ms")
+            if row.get('inferred'):
+                add(f"Gufo queue {engine.get('queue_ms', '—')}   TTFT {engine.get('ttft_ms', '—')}   "
+                    f"restore {engine.get('cache_restore_ms', '—')}   batch {engine.get('batch_width', '—')}")
+    for e in hybrid['unmatched'][:2]:
+        frame.add(1.8, f"  Unmatched {e['request']}   {hybrid_cache(e)}   input {tok(e.get('prompt_tokens'))}"
+                  f"   cached {tok(e.get('cached_tokens'))}   fresh {tok(e.get('prefill_tokens'))}")
+
+
 def infrastructure_frame(snap, width, height, ui):
     """The host overview. Every finished-request table has the same fixed height, whatever the window size."""
     frame, _ = _infrastructure_lines(snap, width, height, ui, RECENT_ROWS)
@@ -3336,7 +4050,10 @@ def infrastructure_frame(snap, width, height, ui):
         if len(frame.rows) < height:
             break
         frame.rows = [r for r in frame.rows if r[3] != group]
-    return frame.lines(width, height, [f'{GREY}i local detail   p pause   q quit     — unavailable{RESET}'])
+    footer = 'i local detail   p pause   q quit     — unavailable'
+    if any((h.get('hybrid') or {}).get('passive') for h in snap['hosts']):
+        footer = 'h jobs   e Gufo   [ older   ] newer   p pause   q quit   — unavailable'
+    return frame.lines(width, height, [f'{GREY}{footer}{RESET}'])
 
 
 def _infrastructure_lines(snap, width, height, ui, history_rows):
@@ -3353,7 +4070,7 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
 
     def endpoint(label, state, model, slots, rates, history, pool, age=None, model_file=None, image=False,
                  strata=False, outside=None, embedding=False, alternatives=(), switching=None, client=None,
-                 boundaries=(), shown_label=None):
+                 boundaries=(), shown_label=None, ram_reports=None):
         colour = GREEN if state in ('ready', 'ready · image generation', 'ready · embeddings') else YELLOW
         if switching:
             state, colour = f'switching to {switching}', YELLOW
@@ -3372,6 +4089,8 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         client_part = f'   {client_text(client, STALE_SECONDS)}' if client else ''
         title = (f'  {shown_label or BOLD + label + RESET}   {colour}{state}{RESET}{sampled}{busy_text}{client_part}'
                  + (f'   {model_text}' if model != '—' else ''))
+        if ram_reports:
+            title += f'   {GREY}RAM reports {ram_reports}{RESET}'
         recent = sorted((r for r in history if r.get('end') is not None and r.get('status') not in ('lost', 'unseen')),
                         key=lambda r: r['end'], reverse=True)
         if embedding:
@@ -3480,7 +4199,7 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         """One row per slot in fixed columns; the table header above names them. An idle slot keeps its row."""
         observed = slot.get('observed', slot.get('running'))
         phase = slot.get('activity') or slot.get('phase') or 'unknown'
-        if observed is None and phase not in ('offline', 'no data'):
+        if observed is None and phase not in ('offline', 'no data', 'paused', 'resuming'):
             phase = 'unknown'
         used, n_ctx = slot.get('occupancy'), slot.get('n_ctx')
         share = used/n_ctx if pool is None and n_ctx and used is not None else None
@@ -3501,12 +4220,21 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
     right = (f'{YELLOW}PAUSED{RESET}   ' if ui.get('paused') else '') + clock(snap['now'] + snap['wall_offset'])
     frame.add(0, title + ' ' * max(3, width - visible(title) - visible(right)) + right)   # the clock closes the row
     for host in snap['hosts']:
+        hybrid = host.get('hybrid') or {}
+        if ui.get('jobs') and not hybrid.get('passive'):
+            continue
         age = host['age']
         status = host['state']
         if age is not None and age > STALE_SECONDS:      # only old readings are worth a note
             status = ', '.join(filter(None, (status, f'stale {duration(age)} ago')))
         title = host['name'] + (f'  {RESET}{GREY}{host["platform"]}' if host['platform'] else '')
         frame.add(1, rule(title, width, CYAN, status))
+        if hybrid.get('passive') and ui.get('jobs'):
+            if ui['jobs'] == 'e':
+                engine_journal(frame, hybrid, ui.get('page', 0))
+            else:
+                hybrid_journal(frame, hybrid, ui.get('page', 0), width)
+            continue
         hw = host['hardware']
         if width >= 80 and height >= 24:
             # One group per three-line LED row: a short window drops the wrapped lower rows first and keeps the
@@ -3536,6 +4264,9 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
             frame.add(3, f'{label}{process["pid"]:>{GRID_NOW}}  {what}{more_text}')
         if host.get('discovery_available') is False:
             frame.add(3, f'  {YELLOW}Listener discovery unavailable{RESET}')
+        if hybrid.get('passive'):
+            hybrid_panel(frame, hybrid, width)
+            continue
         # Profiles at rest, a group without a chosen profile and test servers that ended are not shown.
         listed = [ep for ep in host['endpoints'] if ep.get('no_profile') or not (ep.get('standby') or
                    (ep.get('discovered') and ep.get('gone')))]
@@ -3556,8 +4287,9 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
             engine = ENGINE_NAMES.get(engine, engine)
             # The title names engine and port; an embedding server says so instead. The configured name stays the
             # block's key. A switch between profiles shows as `switching to …`.
+            address = ep.get('address') or f':{ep.get("port")}'
             shown = BOLD + (f'Embeddings   {engine}' if ep.get('embedding') else
-                            f'{engine} :{ep["port"]}' if ep.get('port') else engine) + RESET
+                            f'{engine} {address}' if ep.get('port') else engine) + RESET
             # The names a server answers to are left out where a process row shows the model file it loaded.
             loaded = any(p and ep.get('port') in (p.get('ports') or []) and p.get('model_arg')
                          for p in host.get('process_rows') or [])
@@ -3566,7 +4298,18 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
                      ep['slots'], ep['rates'], ep['history'], ep['kv_pool'], ep['age'], ep.get('model_file'),
                      ep.get('image', False), ep.get('strata', False), ep.get('outside'), ep.get('embedding', False),
                      ep.get('alternatives') or (), ep.get('switching'), ep.get('client'),
-                     ep.get('boundaries') or (), shown)
+                     ep.get('boundaries') or (), shown, ep.get('ram_reports'))
+        # Keep completed work without allocating LEDs or slots for past servers.
+        past = list(host.get('retired') or [])
+        for ep in host['endpoints']:
+            if ep.get('standby') and not ep.get('discovered'):
+                past.extend(dict(r, port=ep['port']) for r in ep['history'] if r.get('end') is not None)
+        if past:
+            past = sorted(past, key=lambda r: r['end'], reverse=True)[:history_rows]
+            header, rows, _ = recent_table_rows(past, width - 8, snap['wall_offset'])
+            frame.add(3.8, f'  {GREY}Past    {header}{RESET}', 'recent:past:title')
+            for index, (record, line) in enumerate(zip(past, rows)):
+                frame.add(4.2 + index / 100, f"  {record['port']:>5} {line}", 'recent:past')
     return frame, len(blocks)
 
 
@@ -3610,6 +4353,8 @@ def render(snap, width, height, ui=None):
     keys = f"{GREY}h history  e events  p pause  ? help  q quit{RESET}" if width >= 100 else f'{GREY}? help  q quit{RESET}'
     if snap.get('local_host'):
         keys = 'i infrastructure  ' + keys
+    if visible(left) + visible(keys) + 2 > width:
+        keys = keys.replace('  ', ' ')
     frame.add(0, spread(left, keys, width))
 
     servers = snap['servers']
@@ -3681,7 +4426,8 @@ def llama_panel(frame, snap, server, width, graph, shift, wall, big=False):
     for index, slot in enumerate(shown):
         if index >= 1 and not slot['running']:
             holds = f" · holds {tok(slot['occupancy'])} tok" if slot['occupancy'] else ''
-            frame.add(4+shift+index*0.1, f" {GREY}slot {slot['id']} idle{holds}{RESET}")
+            state = 'idle' if slot.get('observed') is False else '—'
+            frame.add(4+shift+index*0.1, f" {GREY}slot {slot['id']} {state}{holds}{RESET}")
             continue
         slot_rows(frame, snap, server, slot, width, graph, shift+index*0.2, wall, multi=len(slots) > 1,
                   series=index == 0, big=big if index == 0 else False)
@@ -3696,6 +4442,22 @@ def llama_panel(frame, snap, server, width, graph, shift, wall, big=False):
         frame.add(6+shift, process_line(process, width))
     if server.get('strata'):
         frame.add(6.1+shift, strata_line(server['strata'], width))
+    elif server.get('basalt') is not None:
+        frame.add(6.1+shift, basalt_line(server['basalt'], width))
+
+
+def basalt_line(info, width):
+    """Last completed request, independent of how many experts fit in memory."""
+    parts = []
+    for field, label in (('hit_rate', 'expert hits'), ('pcie_share', 'PCIe'), ('ssd_share', 'SSD')):
+        share = basalt_number(info.get(field))
+        parts.append(f'{label} {share*100:.1f}%' if share is not None and share <= 1 else f'{label} —')
+    accepted, offered = as_int(info.get('drafts_accepted')), as_int(info.get('drafts_offered'))
+    if offered and accepted is not None and 0 <= accepted <= offered:
+        parts.append(f'drafts {accepted}/{offered} accepted')
+    else:
+        parts.append('drafts —')
+    return fit(" last request  " + "  ·  ".join(parts), width)
 
 
 def strata_line(info, width):
@@ -4209,6 +4971,10 @@ def footer_line(snap, offline, width):
     if denied:
         parts.append(f"{YELLOW}access denied: {', '.join(denied)}{RESET}")
         offline = [s for s in offline if s['state'] != 'access denied']
+    unknown = [s['label'] for s in offline if s['state'] == 'unrecognized API']
+    if unknown:
+        parts.append(f"{YELLOW}unrecognized API: {', '.join(unknown)}{RESET}")
+        offline = [s for s in offline if s['state'] != 'unrecognized API']
     if offline:
         names = []
         for server in offline:
@@ -4345,9 +5111,22 @@ def run(monitor, options):
                 if key in ('p', 'P', ' '):
                     ui['paused'] = not ui['paused']
                     frozen = monitor.snapshot() if ui['paused'] else None
+                elif key in ('h', 'H', 'e', 'E', '[', ']') and ui.get('infrastructure', snap.get('overview_default')) and any(
+                        (h.get('hybrid') or {}).get('passive') for h in snap['hosts']):
+                    if key in ('[', ']'):
+                        ui['jobs'] = ui.get('jobs') or 'h'
+                        panels = [h['hybrid'] for h in snap['hosts'] if (h.get('hybrid') or {}).get('passive')]
+                        if ui['jobs'] == 'e':
+                            last = max((len(hybrid_engines(h))-1)//6 for h in panels)
+                        else:
+                            last = max((len(h['rows'])-1)//4 for h in panels)
+                        ui['page'] = max(0, min(last, ui.get('page', 0) + (1 if key == '[' else -1)))
+                    else:
+                        ui['jobs'] = None if ui.get('jobs') == key.lower() else key.lower()
+                        ui['page'] = 0
                 elif key in ('h', 'H'):
                     ui['history'] = not ui['history']
-                elif key in ('i', 'I'):
+                elif key in ('i', 'I') and not snap.get('hybrid_only'):
                     ui['infrastructure'] = not ui.get('infrastructure', snap.get('overview_default', False))
                 elif key in ('e', 'E'):
                     ui['events'] = not ui['events']
@@ -4412,17 +5191,18 @@ def parse_options(argv=None, saved_inventory=False):
     parser.add_argument('--infrastructure', nargs='?', const='', metavar='FILE',
                         help='open the host overview (uses infrastructure.json beside InferDeck if present; '
                              'a plain start does the same when that file exists)')
+    parser.add_argument('--hybrid-only', action='store_true',
+                        help='only passive hybrid hosts from the inventory, no local or remote API polling')
     parser.add_argument('--local', action='store_true', help='this computer only, even if infrastructure.json exists')
-    parser.add_argument('--llamacpp-url', action='append', help='llama.cpp server base URL; repeatable '
+    parser.add_argument('--llamacpp-url', action='append', type=server_url, help='llama.cpp HTTP base URL (http:// only); repeatable '
                         '(default: http://127.0.0.1:8080, :8193 and :8194)')
-    parser.add_argument('--ollama-url', action='append', help='Ollama base URL; repeatable (default http://127.0.0.1:11434)')
-    parser.add_argument('--no-discover', action='store_true', help='do not look for llama-server and ninfer-serve '
-                        'processes on other ports')
-    parser.add_argument('--no-ollama', action='store_true', help='do not poll Ollama')
-    parser.add_argument('--no-gpu', action='store_true', help='disable GPU telemetry (NVML and GPU memory counters)')
+    parser.add_argument('--ollama-url', action='append', type=server_url, help='Ollama HTTP base URL (http:// only); repeatable (default http://127.0.0.1:11434)')
+    parser.add_argument('--no-discover', action='store_true', help='skip listener discovery, keep configured and default URLs')
+    parser.add_argument('--no-ollama', action='store_true', help='skip Ollama URLs and discovered Ollama listeners')
+    parser.add_argument('--no-gpu', action='store_true', help='disable GPU telemetry in direct collectors and probes')
     parser.add_argument('--server-log', action='append', metavar='[PORT=]PATH',
                         help='llama-server log file for exact request facts; found automatically from --log-file')
-    parser.add_argument('--no-server-log', action='store_true', help='do not read llama-server log files')
+    parser.add_argument('--no-server-log', action='store_true', help='disable automatic logs, journals and PolyStrata RAM notices')
     parser.add_argument('--pi-agent-dir', help="Pi agent directory: shows Pi's context window and compaction threshold")
     parser.add_argument('--interval', type=int, default=500, help='llama.cpp /slots poll interval in ms (250..5000, default 500)')
     parser.add_argument('--fps', type=float, default=4.0, help='screen refresh rate (1..10, default 4)')
@@ -4441,10 +5221,14 @@ def parse_options(argv=None, saved_inventory=False):
     parser.add_argument('--once', action='store_true', help='print one frame and exit (for scripts and logs)')
     parser.add_argument('--collect', type=float, default=3.0, help='seconds of live collection before --once prints')
     parser.add_argument('--color', action='store_true', help='keep ANSI colours with --once')
-    parser.add_argument('--width', type=int, help='frame width (default: terminal width)')
-    parser.add_argument('--height', type=int, help='frame height (default: terminal height)')
+    parser.add_argument('--width', type=int, help='frame width (default: terminal width, 120 with --once)')
+    parser.add_argument('--height', type=int, help='frame height (default: terminal height, 30 with --once)')
     parser.add_argument('--version', action='version', version=f'InferDeck {VERSION}')
     options = parser.parse_args(argv)
+    if options.hybrid_only:
+        if options.local or options.demo or options.no_server_log:
+            parser.error('--hybrid-only needs the inventory and server logs')
+        options.infrastructure = options.infrastructure or ''
     saved = os.path.join(os.path.dirname(__file__), 'infrastructure.json')
     options.local_probe = bool(saved_inventory and LINUX and not options.demo
                                and os.path.isfile(os.path.join(os.path.dirname(__file__), 'host_probe.py')))
@@ -4469,9 +5253,23 @@ def parse_options(argv=None, saved_inventory=False):
     options.interval = max(250, min(5000, options.interval))
     options.fps = max(1.0, min(10.0, options.fps))
     options.server_log = parse_server_logs(options.server_log)
+    # Repeating the same base URL must not create another poller. Distinct proxy paths remain separate.
+    for urls in (options.llamacpp_url, options.ollama_url):
+        if urls:
+            unique = {}
+            for url in urls:
+                parts = direct_url(url)
+                unique.setdefault((parts.hostname, parts.port or 80, parts.path), url)
+            urls[:] = unique.values()
     options.default_llamacpp, options.default_ollama = not options.llamacpp_url, not options.ollama_url
     options.llamacpp_url = options.llamacpp_url or ['http://127.0.0.1:8080', 'http://127.0.0.1:8193', 'http://127.0.0.1:8194']
     options.ollama_url = [] if options.no_ollama else (options.ollama_url or ['http://127.0.0.1:11434'])
+    if options.hybrid_only:
+        options.inventory['hosts'] = [h for h in options.inventory['hosts'] if h.get('hybrid')]
+        if not options.inventory['hosts']:
+            parser.error('--hybrid-only needs at least one hybrid host')
+        options.llamacpp_url, options.ollama_url = [], []
+        options.local_probe, options.no_discover = False, True
     return options
 
 

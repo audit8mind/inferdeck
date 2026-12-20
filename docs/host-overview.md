@@ -22,6 +22,12 @@ starts its probe (`host_probe.py`, the one it runs on SSH hosts) directly and re
 temperature, power, VRAM, GTT, GPU processes) come from `/proc` and sysfs. With an `infrastructure.json` this
 computer comes first, once, followed by the SSH hosts; `--local` leaves those out. `q` ends the probe and the
 journal followers it started. `i` switches to the detail view, which is built for Windows and shows less here.
+The local probe shares its listener scan with the direct collectors. Explicit `--llamacpp-url` and
+`--ollama-url` addresses appear even with `--no-discover` or without `ss`. A loopback URL takes precedence
+over discovery on its port. A non-loopback URL appears under `Endpoint / host unassigned`. The automatic
+Gufo collector uses the probe and its journal. Use discovery for Gufo instead of overriding its port with
+a direct URL. The SSH hosts keep their own configured adapters and polling intervals.
+
 See [Requirements and limits](reference.md#requirements-and-limits) for what the probe needs.
 
 The frame at the top is drawn from a synthetic probe stream (`probes/overview_frames.py`). Its figures follow
@@ -59,13 +65,21 @@ port, the remote probe follows that container's request journal (`podman logs -f
 Gufo's own per-request record (`src journal`, cancellations as `cancel`). These rows are Gufo's measurements; the
 live slot LEDs and every rate marked `~` remain estimates from polling.
 
+Gufo completions are delivered as soon as the journal follower reads them. Replaying the same
+container, request ID and completion timestamp adds no row. The follower has a bounded drain on
+shutdown. A request that finishes before attachment or never reaches the follower can still be missed.
+The slot task ID and the HTTP request ID in the table are separate counters.
+If `podman` cannot start or `--no-server-log` is set, the API readings continue without journal data.
+
 On a registered Linux host the sampler uses `ss -Hltnp` to find loopback-accessible
 listeners owned by visible `llama-server`, `gufo` (Nix: `.gufo-wrapped`), `ollama` and
 `ninfer-serve` processes. The last two use the model-listing adapter. Newly discovered listeners are polled
-without credentials. Configured ports keep their own adapter and key. A listener
-that disappears on a successful scan stays as `offline` with its last slot rows; the
-next new listener on that host takes its place (the same port first), so the blocks
-below do not move. A new owner starts a fresh slot history. A failed scan leaves the last inventory in place and flags the discovery
+without credentials. Configured ports keep their own adapter and key. On a successful scan a vanished
+listener gives up its live rows. Its completed requests remain in `Past`, identified by port.
+The host keeps the last ten retired rows in memory. A new owner starts a fresh slot history.
+A returning listener needs a fresh sample even if its PID is unchanged. A failed slot read
+leaves the slot positions in place with an unknown busy count and no live rates.
+Restarting InferDeck clears the tables. A failed scan leaves the last inventory in place and flags the discovery
 failure. `--no-discover` keeps explicitly configured endpoint probes. Linux local
 collection also uses procfs, AMDGPU sysfs and the listener list when the host
 modules are present. The Windows detail view keeps its existing native collectors.
@@ -76,8 +90,8 @@ without a prompt and its host key must already be known. The remote Linux host n
 later) and read access to its kernel counters and the configured key file; see
 [Requirements and limits](reference.md#requirements-and-limits) for the optional tools. A single SSH channel per host carries the sampler on stdin. The
 sampler runs in memory, reads each endpoint over remote loopback and returns counters.
-The bearer token stays on the host. Hardware and endpoint sampling run independently
-at three-second intervals after each read. Disconnects retry after five seconds.
+The bearer token stays on the host. Hardware samples run every three seconds. The probe polls ordinary endpoints
+every second while busy and every three seconds while idle. Disconnects retry after five seconds.
 
 On monitored Linux hosts, the hardware rows also show processes with a readable
 DRM render-node file descriptor. This includes standalone CLI benchmarks. `device open`
@@ -93,8 +107,9 @@ on an endpoint port (configured or discovered), the row names that port, e.g. `:
 otherwise, as for an engine behind a separate HTTP process, the field stays empty. While the host sends no
 process list (disconnected, readings stale) the rows keep their place, greyed, and read `stale`.
 
-An endpoint that becomes unreachable keeps the slot rows it last reported, marked
-`offline` and without values, so its block and LED fields keep their place.
+An endpoint that becomes unreachable keeps its slot positions. A failed slot read immediately
+clears the phase, occupancy, busy count and rates. A short request can finish between polls and
+appear only in the completed table.
 
 Everything under a remote host is measured on that host, which is what `SSH connected` in its title says.
 Whether a client on this computer reaches the same API is a separate question: a tunnel, a proxy or a firewall
@@ -114,25 +129,39 @@ the last N seconds (24, 16 or 10, by width) or a capacity bar, then details:
 
 ```text
                      now  last 16 s
-  GPU                97%  ████████████████   SoC 85.1 W   Radeon 8060S
-  CPU                 6%  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
-  decode      55.1 tok/s  ████ ▇▇▇▇▇ ██▇▇▄
-  prefill      0.0 tok/s
-  Gufo I/O          2.8%  ▁▁▁▁▂▁▁▁▁▁▂▂▁▁▁▃   Host I/O 2.9%
-  NVMe read    131 MiB/s  ▁▁▁▁▂▁▁▁▁▃▃▁▁▁▁█     1'385 IOPS   await  0.38 ms   QD   0.6    55°C
-  NVMe write  29.4 MiB/s      ▇    ▁█    ▂       509 IOPS   await  0.16 ms
-  RAM           54.6 GiB  ███████████████░   / 59.2 GiB   avail 4.6 GiB   min 4.6 GiB 21:47
-  GTT           44.8 GiB  █████████████░░░   / 56.0 GiB   VRAM 0.2/2.0 GiB
-  PID             549268  qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+  GPU                97%  ████████████████   SoC 83.8 W   Radeon 8060S
+  decode      33.2 tok/s          ·███████
+  prefill      0.0 tok/s  ████▆▆▆█
+  DRAM          186 GB/s  ▂▂▃▂▃▂▂▂▃▅▆▆▇▇▇▇    77% of 242   write  1.7    5.53 GB/tok (5 s)
+  limit              24%  ███████████▅▇▄▃▂   SoC power (sPPT)   GFX 2.89  MCLK 1.00  FCLK 1.86 GHz
+  CPU                 4%  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+  Engine I/O        0.0%                     Host I/O 0.0%
+  NVMe read    0.1 MiB/s  ▅▁▁▁▃▁▄ ▁▁▁▁▁▁▁▁         5 IOPS   await  0.60 ms   QD   0.0    53°C
+  NVMe write   2.0 MiB/s  ▁         ▁    ▂       314 IOPS   await  0.04 ms
+  RAM           55.4 GiB  ███████████████░   / 59.2 GiB   avail 3.8 GiB   min 2.5 GiB 20:26
+  GTT           52.7 GiB  ███████████████░   / 56.0 GiB   VRAM 0.2/2.0 GiB
+  PID            1044973  gufo
 ```
 
 - **Graphs.** All graphs show one sample per second in the same columns, so a drop in decode can be read against
-  GPU, CPU and I/O stalls of the same seconds. The value column holds the widest value the grid shows
+  GPU, memory traffic, limit, CPU and I/O stalls of the same seconds. The value column holds the widest value the grid shows
   (`134.0 tok/s`, `12345 tok/s`), so no value moves a graph.
   - The value now is the graph's newest sample.
   - On a Linux host the probe reads CPU and GPU load once per second for this, beside its three-second hardware
     sample.
-  - `decode` and `prefill` are the summed live rates of the busy slots; they read `—` when no slot has a reading.
+  - `decode` and `prefill` are the summed live rates of the busy slots. They read `—` when no slot has a reading,
+    and while a slot is in that phase without a rate yet: a request that has just begun to decode has emitted too
+    few tokens for one. `0.0` means that no slot is in that phase.
+  - A slot's LED is drawn from the slot's live rate with every frame; the row shows the newest one-second sample.
+    At the start of a decode the LED can therefore show a rate while the row still shows the second before
+    (`—`, or `0.0` if that second was still prefill), for up to a second. The dot in the `decode` graph above is
+    such a second: the decode had begun and had no rate yet.
+  - Known limitation: the live rates are estimates from the slots' token counters, polled and smoothed over the
+    last few seconds. At the start of a decode the estimate lags, so a short answer can read well off the
+    engine's own rate. Measured on a laptop (PolyStrata, 2026-12-17, 61 requests, the shown value against the
+    engine's figure per request): decodes of eight seconds or more within 3 %. Of the shorter ones half were within
+    3 %, single answers of 300 tokens up to 33 % off. The request tables show each finished request's own
+    figures.
 - **Capacity bars.** RAM, GTT and VRAM show the used share as `used / total`; `avail` gives what is left.
   - Available RAM turns yellow below 4 GiB and red below 2 GiB. On a unified-memory host this is also what a
     growing context can still take.
@@ -142,6 +171,13 @@ the last N seconds (24, 16 or 10, by width) or a capacity bar, then details:
 - **GPU.** The row names the GPU by its identifying part (`RTX 5060 Laptop`, `Radeon 8060S`; AMD GPUs come from
   libdrm's `amdgpu.ids` table when the host has it) and its power in watts. On an APU the reading is the whole SoC's,
   CPU included, and says `SoC`.
+  - An NVIDIA GPU also shows the power limit its driver enforces right now, beside the draw:
+    `64.5 / 65.8 W   RTX 5060 Laptop`. The limit is not fixed. On an RTX 5060 Laptop it read 75 W while the GPU
+    idled and about 66 W while it decoded (see "NVIDIA GPU" below). A draw close to the limit says the GPU runs
+    at it.
+  - NVML averages the draw over a second and reports the limit of the moment, so the draw can read above the
+    limit for a second (`66.9 / 64.5 W`). Both are shown as read.
+  - A missing value reads `—` (`64.5 / — W`). A GPU that reports no limit shows the draw alone.
 - **PID.** The rows of the GPU processes (two places per Linux host) show the PID and the model file the process
   loaded; a process that names no file shows its name. Without a process the PID row reads `—`; an unused second
   place stays blank. Two model sets can hold files of the same name, so the
@@ -205,10 +241,186 @@ requests form a table:
 
 Only a window too short for everything drops the least important rows, active slots and endpoint status last.
 
+### Memory traffic and limit
+
+Two rows stand under `decode` and `prefill`, on the same seconds. They show what the token rate is running
+against: how much memory the host moves, and whether a power or temperature limit holds the chip. The frame
+above is a request at the change from prefill to decode. While the prompt was read, the host read about 60 GB/s
+and the slow power limit held the SoC the whole time (`limit` at 100 %). In the decode it reads three times as
+much (186 GB/s, 77 % of the ceiling) for 33 tok/s, and the limit holds for a quarter of the second.
+
+Only an AMD APU on a Linux host has these rows. InferDeck shows on each platform the readings that say most
+there; the same rows on every host are not a goal. Why an NVIDIA host has neither row is below.
+
+**AMD APU on a Linux host: `DRAM` and `limit`.** The probe reads amdgpu's `gpu_metrics` table (format 3.0, as a
+Radeon 8060S reports it) without root.
+
+- **`DRAM`** is the read bandwidth of the whole SoC's memory in GB/s. CPU and GPU share that memory, so both are
+  in it. The firmware reports a one-second average.
+  - Beside it: the share of the host's ceiling, the write bandwidth in GB/s, and `GB/tok` (below).
+  - The ceiling is the host's measured memory bandwidth, set as `"dram_ceiling": 242` (GB/s) on the host in
+    `infrastructure.json`. It is the graph's full height. Without it the row reads `peak N`, the highest value
+    seen since InferDeck started, and the graph is scaled to that.
+- **`limit`** is the share of each second in which the firmware held the SoC at a limit. Beside it stand the limit
+  with the largest share and the clocks, in GHz: `GFX 2.88  MCLK 1.00  FCLK 1.69 GHz`.
+  - `GFX` is the GPU's clock. `MCLK` is the memory clock (the table's `average_uclk_frequency`, the value the
+    driver marks as current in `pp_dpm_mclk`), `FCLK` the fabric clock (`average_fclk_frequency`). All three come
+    from the same table and are the reading of now, like the SoC's power; the share and the limit's name are the
+    last second's.
+  - `MCLK` says whether the memory runs at its highest level. On the reference host it read 1000 MHz, the highest
+    of the three levels the driver lists (400, 800, 1000), in all 597 readings of one minute under inference load
+    (2026-12-18, ten readings per second).
+  - `FCLK` moved between 1645 and 1910 MHz in the same minute (median 1685) and did not reach the highest listed
+    level, 2000 MHz. Whether it limits the memory bandwidth is not established.
+  - A host whose table does not report the two shows `GFX` alone. Once reported, they keep their place and a
+    missing value reads `—`.
+  - `SoC power (SPL)`, `(sPPT)` and `(fPPT)` are the package power limits: sustained, slow average and fast
+    average. `CPU`, `GPU` and `SoC temperature` and `PROCHOT` are the thermal ones. Without a limit the row
+    reads `0%` and `no limit`.
+  - A power limit at 100 % is the normal state of an APU under a long load, not a fault. Whether it costs token
+    rate is what the rows above it show.
+  - The SoC's power of the same second is in the `GPU` row.
+
+**Unknown stays unknown.** The firmware's bandwidth value is 16 bit wide in MB/s, so it starts again from zero
+every 65.5 GB/s. Inference passes that point two or three times. The probe therefore reads the table ten times
+per second and follows the value from a known zero point: a second in which the GPU idled (2 % or less), when the
+CPU alone moves less than 65.5 GB/s.
+
+- Until the first such second after InferDeck started, `DRAM` reads `—` and
+  `unknown: needs 1 s of GPU idle as zero point`.
+- When a reading comes more than 0.25 s late, the passes in between were not seen. `DRAM` then reads `—` and
+  `unknown: no reading for 0.42 s, needs 1 s of GPU idle` until the GPU idles again. The time is how long the host
+  went without a reading when the chain broke; it tells a short stall of the probe from a long one. A reading that
+  failed instead reads `unknown: a reading failed, needs 1 s of GPU idle`.
+- Under a load without pauses this can last minutes. The value is never estimated, and the row keeps its place.
+  - The GPU's activity is itself a filtered value (time constant one second). After a request ends it takes
+    about 3.7 s to fall to 2 %, so the zero point comes about 4.7 s after the end of a request (median of 31
+    request ends on the reference host, 4.6 to 4.8 s). Requests that follow each other without such a pause give
+    none.
+- `limit` does not depend on this: its counters only add up, so a late reading costs them nothing.
+
+**Keeping the outages (optional).** How often the reading is lost, by how much, and how long it stays away is what
+decides whether more can be done about it. A host key in `infrastructure.json` keeps that in a file:
+
+```json
+"dram_log": "dram-outages.jsonl"
+```
+
+- A relative path is taken beside `infrastructure.json`. Its folder must exist, or InferDeck does not start.
+- InferDeck appends two lines per outage and none in between: one when the bandwidth is lost after it had been
+  known, one when it is known again.
+
+  ```json
+  {"event": "lost", "host": "GPUBOX", "at": "2026-12-18T19:53:22+01:00", "why": "late reading", "gap_s": 0.42, "last_read_gbs": 151.2, "last_read_age_s": 1.0, "gpu_util": 98}
+  {"event": "resumed", "host": "GPUBOX", "at": "2026-12-18T19:58:34+01:00", "lost_at": "2026-12-18T19:53:22+01:00", "after_s": 312.2}
+  ```
+
+  - `why` is `late reading` (with `gap_s`, the time without a reading), `failed reading`, `readings do not fit` or
+    `no reading`.
+  - `last_read_gbs` is the last known read bandwidth in GB/s and `last_read_age_s` its age.
+  - `gpu_util` is the GPU's load in the second the outage was reported.
+  - `after_s` is the time until the bandwidth was known again.
+- When the probe ends before that (the SSH connection, or InferDeck itself), the second line reads
+  `"event": "ended"` and says how. A bandwidth that is unknown from the start is no outage and writes nothing.
+- Every value is one the overview already has; nothing is read for the log. The probe reports once per second and
+  the times are those of the computer InferDeck runs on, so they are exact to about a second.
+- The file is written on the computer InferDeck runs on, never on the host. Without the key InferDeck writes
+  nothing, as before. The two example lines above are made up.
+
+**NVIDIA GPU (NVML): neither row.** NVML reports no memory bandwidth without elevated rights, and InferDeck asks
+for none. The readings NVML does give were tried as two rows under inference load (RTX 5060 Laptop, driver
+617.71, 2026-12-17: 460 seconds, nine requests, NVML read five times per second beside it). They said too little
+to stand beside `decode` and `prefill`:
+
+- **Memory utilisation** is the share of time in which the GPU's own memory was read or written. It is not a
+  bandwidth, and it says nothing about system RAM, where an engine may keep part of the model.
+  - Only decode stood out: median 48 % during decode, 22 % during prefill at 98 % GPU load, and 23 % while the
+    GPU idled at 0 % load.
+  - The overview took one reading per second. Two instances showed different values for the same seconds:
+    median 4 points apart, at most 35.
+- **Time at a limit** has two sources in NVML, and they contradicted each other:
+
+  | NVML source | idle | prefill | decode |
+  | --- | ---: | ---: | ---: |
+  | counters of time at the software power cap and the software thermal limit (field values 74 and 269), seconds per second | 1.00 | 0.12 | 0.01 |
+  | throttle reasons naming the software power cap, share of readings | 0 % | 88 % | 91 % |
+
+  - The counters ran while the GPU idled and nearly stood under load. The reasons said the opposite.
+  - The power draw fits the reasons. A second run the same day (749 seconds, nine requests) read the enforced
+    power limit with every reading. It was 75.0 W in every idle reading. During decode it was never 75 W: it
+    moved around a median of 65.8 W (5th to 95th percentile 62.9 to 68.7 W), and the draw was a median 1.2 W
+    below it. During prefill it mostly stood at 75.0 W, with the draw 0.6 W below.
+  - So the GPU did run at a power limit under load, as the reasons say, and that limit moves. What the counters
+    count is open, and so is what moves the limit. InferDeck therefore shows no limit share for an NVIDIA GPU.
+    It shows the enforced limit itself, beside the draw in the `GPU` row.
+
+What stays: every NVML sample still holds the memory utilisation. It comes with the call that returns the GPU
+load, so it costs no call. The throttle reasons are read once per second as before and appear in the detail view
+(`clocks limited: power cap`). The enforced power limit comes from that same sample (0.7.0 already read it for
+the detail view), so showing it in the overview costs no call either.
+
+**Reading `GB/tok`.** The figure is the memory the host read over the last five seconds, divided by the tokens
+all decoding requests emitted in them. `(5 s)` beside it says so.
+
+```text
+  DRAM          153 GB/s  ▄▅▅▆▆▆▆▆▆▆▆▆▆▅▅▆    63% of 242   write  5.1    1.25 GB/tok (5 s, 2 decoding)
+  DRAM           86 GB/s  ▁▁▁▁▂▃▅▆▆▆▆▆▆▆▄▃    36% of 242   write 24.6       — GB/tok (prefill)
+```
+
+- The values in the `now` column are the last second's, so `DRAM` divided by `decode` gives another number than
+  `GB/tok`. One frame showed 152 GB/s and 132.6 tok/s beside `1.24 GB/tok`: the four seconds before had decoded
+  more slowly (115 to 127 tok/s). Over the whole of those two requests the engine's own rate gave 1.23.
+- The bandwidth is the host's. Everything that reads memory is in it, not only the engine: read the figure as an
+  upper bound for inference.
+- With one request decoding it reads `1.66 GB/tok (5 s)`. The figure depends on the model: the one in the frame at
+  the top reads 5.53 GB per token.
+- With several it names them: `1.25 GB/tok (5 s, 2 decoding)`. The figure is then per token of all of them together.
+  It is lower than one request's, because the requests share each pass over the weights. It is not one request's
+  cost and not comparable with the single-request figure.
+- It is given only while nothing but decode ran for the whole five seconds. Otherwise it reads `— GB/tok` with
+  the reason:
+  - `(prefill)`: a request read its prompt in that time, and its memory traffic would be counted as decode's.
+  - `(other request)`: a slot was busy in a phase InferDeck could not tell.
+  - `(other GPU work)`: a second GPU process was working.
+  - `(bandwidth unknown)`: see above.
+  - No reason: nothing decodes, or a decode is in its first five seconds.
+
+**Cost and check** (reference host, Radeon 8060S APU, 2026-12-17).
+
+- The ten readings per second are the probe's largest cost. Almost all of it is kernel time spent waiting for the
+  firmware's answer, and the firmware answers more slowly while the chip idles.
+  - While the host idled, the probe used 2.9 % of one core (the 0.7.0 probe: 0.7 %), and the SoC drew about
+    0.5 W more (5.2 W without the probe, 5.7 W with it; 100 samples).
+  - During decode it used 2.1 % of one core.
+- Token rates with and without the probe, in alternating order: decode 100.01 against 100.12 tok/s (16 requests of
+  400 tokens, all eight pairs between −0.04 and −0.22 %); prefill of 3,800 fresh tokens 3,364 against 3,395 tok/s
+  (8 requests, pairs between −1.7 and +1.3 %).
+- Checked against an independent ten-per-second recording over 15 minutes of inference load: the row had a value
+  in 900 of 902 seconds, none was off by a wrap (largest difference 6.6 GB/s), and no reading came late.
+- `GB/tok` matched the same bytes divided by the engine's own token counter: median ratio 0.994 over 161 seconds.
+- The rule that the CPU alone stays below one wrap was measured on this host: a copy test reached 60.7 GB/s.
+
+Nothing is recorded: the values exist only while InferDeck runs. The one exception is the optional file of
+outages above.
+
+The rows appear once a host has reported the reading and then keep their place. A stale or reconnecting host
+shows them with `—` and `no reading`. A host without this reading (an NVIDIA GPU, another GPU, an older APU)
+shows neither row.
+
+**Not shown.**
+
+- **Energy per token (`J/tok`): a later extension.** Both inputs are on the screen, the SoC's power and the token
+  rate, but their quotient in one frame is that second's only: one frame read 95.1 W and 33.9 tok/s (2.8 J/tok),
+  and within one minute of the same load the power moved between 83 and 136 W. A figure for the screen needs the
+  rules `GB/tok` has: only seconds in which nothing but decode ran, a stated window, and the number of decoding
+  requests. The power is the SoC's as its firmware reports it, not the computer's at the wall.
+- **Fan speed: deferred.** The reference host exposes none to an unprivileged reader (no hwmon device with a fan
+  input, no ACPI fan device).
+
 ### Storage on Linux hosts
 
-The probe reads a Linux host's disks once per second. Three graph rows of the grid show them, right under the
-other graphs: the I/O stall (`Gufo I/O` above), then `NVMe read` and `NVMe write` (the example above).
+The probe reads a Linux host's disks once per second. Three graph rows of the grid show them, right under
+`CPU`: the I/O stall (`Engine I/O` above), then `NVMe read` and `NVMe write` (the example above).
 
 - **Disk counters.** Throughput, IOPS, the mean time per completed operation (`await`) and the mean queue depth
   come from `/proc/diskstats`, summed over the whole physical disks (no partitions, LVM, loop or zram devices).
@@ -220,8 +432,8 @@ other graphs: the I/O stall (`Gufo I/O` above), then `NVMe read` and `NVMe write
 - **I/O stall.** `Gufo I/O` and `Host I/O` are PSI `full` shares: the time in which all non-idle tasks of the
   group waited for I/O. The graph's scale is the window's peak, at least 10 %.
   - With a readable cgroup for the process behind the first endpoint, the graph shows that process's share (named
-    after its engine, `Gufo I/O`) and the whole machine's beside it (`Host I/O`). Without such a cgroup the row is
-    `Host I/O`.
+    after its engine, `Gufo I/O`, or `Engine I/O` where the name does not fit the column) and the whole machine's
+    beside it (`Host I/O`). Without such a cgroup the row is `Host I/O`.
   - A high queue alone is no proof that inference was blocked; the stall share says whether the engine waited.
 - **Temperature.** The NVMe Composite sensor is read only every ten seconds, because reading it sends the drive a
   command. The probe also reads the root file system's usage then; the overview does not show it.
@@ -270,6 +482,110 @@ Press `i` to return to the local detail screen, or `q` to close the monitor.
 - So the height changes when an engine really starts or stops (or a profile is switched), never with prefill,
   decode or idle.
 
+## Hybrid operation (optional)
+
+This mode requires a Linux host running a Swift/Glimmer gateway, a Gufo primary and a
+llama.cpp specialist. An ordinary OpenAI-compatible endpoint does not provide this telemetry.
+Start with [infrastructure.hybrid.example.json](../infrastructure.hybrid.example.json).
+Copy it to `infrastructure.json` or add its host to your inventory. Set `ssh` to your SSH alias
+and use three distinct listening ports on the remote machine. In the example the gateway
+listens on 8080, Swift on 8081 and Glimmer on 8082.
+
+A hybrid host is passive. Its configured endpoints, client reach checks and automatic HTTP discovery
+are disabled, including during an outage. The companion probe reads local files on that host.
+Use the following command to also leave out this computer and every non-hybrid host.
+
+```
+python inferdeck.py --hybrid-only --once --collect 6 --width 120 --height 32
+```
+
+Omit `--once` for the live display. On Windows, `inferdeck-hybrid.cmd` starts the same view.
+Use `--infrastructure FILE` to select an inventory. The default is the ignored `infrastructure.json`
+beside the script. In the combined overview other hosts keep their ordinary polling behavior.
+A combined start with `--no-server-log` suppresses hybrid logs as well. `--hybrid-only` requires
+a hybrid host and log access enabled. It cannot be combined with `--local`, `--demo` or
+`--no-server-log`. A missing file never enables HTTP as a fallback.
+
+**Upgrading from a development build.** Keep the three port numbers. The previous delegation
+table estimated phases between API polls. Job history now follows timestamps in the gateway
+log. Physical slot occupancy and instantaneous token rates are unavailable in this mode.
+
+### Files on the gateway host
+
+The SSH user needs to see both listener owners in `ss -Hltnp` and be able to read the gateway
+process's working directory through `/proc`. Paths below are relative to that directory.
+
+| File | Evidence |
+| --- | --- |
+| `gateway.json` | `port`, `swift` and `glimmer` must match the inventory. `slots` must match the number of capacities. |
+| `results/swift/ready.json` | `caps` lists context capacities in slot order. |
+| `results/gateway.jsonl` | A `listening` event starts a run. Each job starts with `queued`, an integer `id` and `kind` of `swift` or `glimmer`. The clock is `ms` since the Unix epoch. |
+| `results/swift/server.log` | Gufo `[http]` completion records for generation requests. |
+| `results/glimmer-ID.log` | llama.cpp task and timing lines for the specialist job with that ID. |
+| `results/node.jsonl` | Optional host samples for historical memory readings. The probe reads up to 16 MiB on attach. |
+
+The first three files identify the run. Missing owner information, mismatched ports or unreadable
+logs can leave the panel without a live run. A missing engine timing remains unknown. The host's
+current memory counters can still be available.
+
+### What the panel measures
+
+- The probe resolves the configured gateway listener via `ss` and `/proc/PID/cwd`. Its
+  `gateway.json` must specify the three configured ports. The configured Swift capacities come
+  from `results/swift/ready.json`. They do not promise that both contexts can be filled at once.
+  `Admitted` lists gateway jobs. Gufo's completion log does not identify the physical slot,
+  its current fill or its live token rate. No job is assigned a slot by order.
+- Queue order follows `queued`, `selected` and `rejected`. While pending the elapsed time is
+  measured from the gateway's queued event on its own clock. Once selected, wait is the
+  recorded `queuedMs`, including time behind a specialist. A queued cancellation has no
+  selection or end record. Its wait to rejection is marked `~` and HTTP status stays unknown.
+  Requests rejected before `queued`, including some queue limits, cannot be counted here.
+- The current Swift freezer state comes from cgroup v2. Historical freeze is `frozen` to
+  `thawed`. Resume ends at `recovered` after the gateway's reserve and idle checks.
+  Loading runs from `spawn` to `ready`. Forwarding runs from `glimmer` to `unloading`.
+  The specialist log marks task launch and decode progress. Its final prompt and generation
+  timings are separate from forwarding. The gateway confirms complete process exit and port
+  release with `reaped`. Unload duration ends there. A disappearing listener alone proves neither.
+- The last load and last failed specialist are independent. The failure line names the last
+  observed admission or execution stage and the logged reason. Only a recorded `shortfall`
+  supports a RAM or GTT deficit against the run's actual limits. A 499 client disconnect
+  remains a failed job even when cleanup succeeds.
+- Current available memory, free swap, swap pages moved and memory PSI come from
+  `/proc/meminfo`, `/proc/vmstat` and `/proc/pressure/memory`. Changes cover up to about
+  ten seconds. The panel gives the measured interval. PSI some/full are percentages of
+  elapsed time with some/all non-idle tasks stalled. Swap transfers use the host page size.
+  Historical minima and changes use the samples inside the job's queue-to-end window in
+  `results/node.jsonl`. It can rotate. Without a sample, gateway RAM readings at freeze,
+  readiness and recovery may still be available. These readings describe the host.
+  RAM and GTT can overlap on unified memory.
+
+### History and attribution
+
+Press **h** for jobs or **e** for Gufo completions. Press the same key again to return.
+Use **[** for older pages and **]** for newer ones. **p** pauses the display and **q** quits.
+
+Each job is keyed by the gateway's listening timestamp and its numeric job ID. On connection
+the probe replays complete lines, then reads appended records every second. Short phases
+can finish between screen updates. Their timestamps still reach the history. Stale or lost
+observations clear the live state after three seconds or immediately on disconnect. A job may finish after a listener disappears.
+The probe drains the old logs once more on replacement and merges replayed records.
+
+- The panel keeps the latest 256 jobs and up to eight recent specialist jobs. To include an
+  earlier run after restarting InferDeck, set `hybrid_history` on the host to one absolute
+  run directory containing `gateway.json` and `results/`. Only finished jobs are imported.
+  A star identifies earlier jobs in the overview. No automatic scan of other runs occurs.
+- A Glimmer result comes from its job-specific `results/glimmer-ID.log`. Swift results
+  come from the last 32 MiB of `results/swift/server.log` on attach. The log gives UTC
+  seconds and elapsed milliseconds. Only a unique match in both directions is attached,
+  allowing 100 ms around the recorded end second and between engine and forwarding duration.
+  This remains an inference, marked `~`. Ambiguous Gufo results stay separate in **e**.
+- `live`, `restore RAM` and `restore SSD` follow the engine's explicit `cache_reuse` value
+  with positive cached tokens. `full prefill` requires `none`, zero cached tokens and
+  prefill equal to the full input. A cache hit alone cannot establish live reuse.
+  The next two Swift jobs after recovery can belong to different clients. Even a full
+  prefill does not prove that a previous prefix was lost. Gufo queue and TTFT are engine
+  measurements, separate from gateway wait and total latency.
+
 ## Engine profiles (optional)
 
 Endpoints that replace each other on one host (one engine is stopped before the other starts) can share a
@@ -277,8 +593,11 @@ Endpoints that replace each other on one host (one engine is stopped before the 
 `"profiles": {"bulk": "strata-bulk.service"}`. The SSH probe reads each unit's state with
 `systemctl --user is-active`. If a script switches between the profiles, two optional host keys describe it:
 `profile_lock`, a lock file the switcher holds with `flock` while it switches (looked up in `/proc/locks`, never
-taken), and `profile_log`, a log whose last `YYYY-MM-DD HH:MM:SS switch <profile>` line names the target. InferDeck
-changes nothing. Without systemd, units or a switcher the group is shown as configured.
+taken), and `profile_log`, a log with `YYYY-MM-DD HH:MM:SS switch <profile>` lines. A target
+requires a new entry since the previous scan, at most 15 seconds old on the host. It remains
+valid only for that lock owner and applies to the group listing that profile. An already
+held lock at startup gives no target. A missing log reading cannot make the last entry new.
+Without systemd, units or a switcher the group is shown as configured.
 
 - The chosen profile (its unit runs) is shown with its slots and LEDs, labelled `engine :port`, beside the engine's
   observed state. Engine and model file say what runs; the profile's own name is not repeated. Chosen but

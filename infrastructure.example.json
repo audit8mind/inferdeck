@@ -8,7 +8,8 @@
         {
           "name": "Inference",
           "adapter": "llama.cpp",
-          "port": 8080
+          "port": 8080,
+          "engine_log": true
         }
       ]
     }
