@@ -70,7 +70,10 @@ the missing readings and leave the server alone.
 
 ## Working on the code
 
-- Tests: `python -m unittest -v test_inferdeck test_infrastructure`. They need no server, no GPU and no SSH.
+- Keep the public checkout independent of any particular machine. Use synthetic fixtures and
+  explicit configuration. Keep personal inventories, credentials, launchers and recordings outside
+  the release. Monitor services without controlling them or coordinating agents.
+- Run `python -B -X utf8 -m unittest discover -v`. Tests need no inference server, GPU or SSH.
 - Read "Guiding principle: a calm instrument" in [DESIGN.md](DESIGN.md) before changing the screen: rows keep
   their place, nothing appears or disappears with the data, a missing reading is `—` and never a zero.
 - InferDeck must stay read-only towards the servers and free of dependencies outside the standard library.

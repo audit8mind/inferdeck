@@ -546,7 +546,7 @@ class DirectEndpointTests(unittest.TestCase):
     def test_a_generic_web_server_is_never_online_on_a_default_or_explicit_port(self):
         for code, body in ((404, b'not found'), (200, b'<html>home</html>'), (200, b'{"status":"ok"}')):
             monitor = top.Monitor(top.parse_options(['--no-discover', '--no-ollama']))
-            source = monitor.sources[1]
+            source, = monitor.sources
             with patch.object(source.client, 'get', return_value=(code, body, None)):
                 source.ingest(1, source.fetch(1))
             self.assertEqual(source.state, 'unrecognized API')
@@ -802,21 +802,21 @@ class MonitorLogic(unittest.TestCase):
         self.assertTrue(found.retired)
 
     def test_default_ports_that_never_answered_leave_the_footer_while_a_server_is_watched(self):
-        monitor = top.Monitor(top.parse_options(['--no-gpu']))                # the built-in list: 8080, 8193, 8194, Ollama
+        monitor = top.Monitor(top.parse_options(['--no-gpu']))                # the built-in list: 8080, Ollama
         refused = dict(slots=(None, None, 'connection refused'))
-        for source in monitor.sources[:3]:
+        for source in monitor.sources[:1]:
             source.ingest(0.0, refused)
-        monitor.sources[3].ingest(0.0, dict(ps=(None, None, 'connection refused')))
+        monitor.sources[1].ingest(0.0, dict(ps=(None, None, 'connection refused')))
         footer = plain(top.render(monitor.snapshot(1.0), 120, 30)).split('\n')[-1]
-        self.assertIn('offline: :8080, :8193, :8194, Ollama :11434', footer)    # nothing is watched: say what was tried
+        self.assertIn('offline: :8080, Ollama :11434', footer)    # nothing is watched: say what was tried
         found = monitor.discover(1.0, {8195: 10}, {10: 'ninfer-serve.exe'})[0]
         feed(found, 2.0, [released(1, 100)])
-        feed(monitor.sources[2], 2.0, [released(1, 100)])                      # :8194 answers once ...
+        feed(monitor.sources[0], 2.0, [released(1, 100)])                      # :8080 answers once ...
         monitor.snapshot(2.5)
-        monitor.sources[2].ingest(3.0, refused)                                # ... and goes away
+        monitor.sources[0].ingest(3.0, refused)                                # ... and goes away
         footer = plain(top.render(monitor.snapshot(4.0), 120, 30)).split('\n')[-1]
-        self.assertIn('offline: :8194', footer)                                # a server that was there is worth a line
-        self.assertNotIn(':8080', footer)
+        self.assertIn('offline: :8080', footer)                                # a server that was there is worth a line
+        self.assertNotIn(':8194', footer)
         self.assertNotIn('Ollama', footer)
         explicit = top.Monitor(top.parse_options(['--no-gpu', '--no-ollama', '--llamacpp-url', 'http://127.0.0.1:7']))
         explicit.sources[0].ingest(0.0, refused)
@@ -892,6 +892,42 @@ def demo_frame(width, height, at=21.0):
 
 
 class Rendering(unittest.TestCase):
+    def test_detail_model_alias_cannot_split_a_terminal_row(self):
+        source = top.LlamaCppSource('http://127.0.0.1:9101', 1)
+        props = dict(model_alias='sample\r\nsecond\tline', default_generation_settings=dict(n_ctx=4096))
+        source.ingest(1, dict(slots=(200, [released(1, 20)], None), slots_received=1, props=(200, props, None)))
+        snap = snapshot_with(source, 2)
+        for width in (80, 120):
+            lines = top.render(snap, width, 35)
+            self.assertIn('samplesecondline', ''.join(lines))
+            self.assertFalse(any(c in line for c in '\r\n\t' for line in lines))
+
+    def test_embedding_detail_has_one_line_without_slot_or_history_panel(self):
+        source = top.LlamaCppSource('http://127.0.0.1:9101', 1)
+        feed(source, 1, [released(1, 20)])
+        snap = snapshot_with(source, 2)
+        server, = snap['servers']
+        server.update(embedding=True, history=[dict(end=1, status='embed', server_elapsed=.012, input=20)])
+        text = plain(top.render(snap, 120, 40))
+        lines = [line for line in text.splitlines() if 'Embeddings' in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn('0/1 busy', lines[0])
+        self.assertIn('12 ms   20 tokens', lines[0])
+        self.assertNotIn('IDLE', text)
+        self.assertNotIn('recent requests', text)
+
+    def test_reuse_rounding_reserves_exact_extremes(self):
+        for cached, expected in [(0, '0.0%'), (1, '<0.1%'), (50000, '50.0%'), (99980, '99.98%'),
+                                 (99999, '>99.9%'), (100000, '100.0%')]:
+            self.assertEqual(top.reuse_percent(cached, 100000), expected)
+            self.assertLessEqual(len(expected), 6)
+        self.assertIsNone(top.reuse_percent(None, 10))
+        self.assertIsNone(top.reuse_percent(0, 0))
+        slot = dict(running=True, input=100000, input_basis='engine', cached=99980,
+                    new_total=20, processed=1, decoded=0, prefill_rate=None)
+        for width in (80, 120):
+            self.assertIn('99.98%', top.input_line(slot, 'prefill', width))
+
     def test_pi_compaction_label_fits_and_distinguishes_disabled_and_unknown(self):
         snap = demo_frame(120, 30, 40.0)
         for enabled, threshold, expected in (

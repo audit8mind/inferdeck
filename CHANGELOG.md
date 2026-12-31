@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.9.0 — 2026-12-31
+
+### Monitoring
+
+- Follow Crucible requests on Linux. Compare busy requests with observed decoders,
+  separate restored prefix tokens from fresh prefill and see how the shared KV pool
+  grows, shrinks and evicts pages. Expired or conflicting pool readings are withheld.
+- Recognise packaged Gufo on Linux, including builds launched through their bundled
+  loader. Track each slot independently. A tilde marks estimated context use and
+  a lower bound marks output observed before the last poll.
+- Discover Strata-family controllers and workers on Linux and Windows. Bind optional
+  credentials to the configured host, port and verified process. Report draft,
+  reuse and cache counters when the engine supplies them.
+
+### Reliability and presentation
+
+- Recheck listener ownership across engine changes and reconnects. Reject replies
+  from replaced processes. Keep engine I/O separate from host pressure and
+  clear the plot when its source changes.
+- Retire decoder counts at request boundaries. Preserve original completion times
+  when available and distinguish missing measurements from idle slots.
+- Keep LED groups intact in small windows and distinguish aliases with long shared
+  prefixes. Show up to three past results per host, retain ten in memory and place
+  embeddings last. The overview now shows the existing `r` reset shortcut.
+
+### Upgrading from 0.8.0
+
+- Ports 8080 and 11434 remain defaults. Ports 8193 and 8194 now require process
+  discovery or [explicit URLs](README.md#choose-a-server).
+- Existing configurations still work. See [Linux monitoring over SSH](docs/host-overview.md#amd-strix-halo-over-ssh)
+  for AMD Strix Halo counters, optional logs and DRAM calibration.
+
 ## 0.8.0 — 2026-12-20
 
 Added

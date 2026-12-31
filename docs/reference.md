@@ -9,7 +9,10 @@
 | [Passive hybrid](host-overview.md#hybrid-operation-optional) | 1 s | Gateway, Swift, Glimmer, freezer and memory counters. Replaces all endpoint polling for a hybrid host. |
 | `/slots` | 500 ms (`--interval`) | one kept-alive HTTP connection per server |
 | NInfer `/stats` | with `/slots` | only for NInfer |
+| Strata `/metrics` | with direct slot polls after identification, or with Linux probe samples | live activity, cache and draft counters, recent requests |
 | `/metrics` | 2 s | finished-request counters (llama.cpp) or per-request records (Basalt) |
+| Crucible health, metrics and `/v1/crucible/kv-pool` | 1 s busy or 3 s idle after each probe | Aggregate gauges, request states, token capacity, allocated bytes and cumulative KV counters. Pool samples expire after 4 s and require a timestamp. |
+| Crucible stderr | continuous follower sampled with endpoint polls | PID journal or verified redirected file with prefill, decode and turn events |
 | `/props` | 60 s | model, quantisation, `n_ctx`, engine |
 | PolyStrata run log on Windows | 2 s | Count new host RAM pressure notices, at most 128 KiB per read. See [RAM reports](engines.md#polystrata-ram-reports-on-windows). |
 | llama.cpp server log | 1 s, appended bytes only | found from `--log-file` on the server's command line, or `--server-log` |
@@ -60,7 +63,7 @@ setting, then Pi's default of 16,384 tokens. InferDeck reads these files without
 ```
 -h, --help                show available options and exit
 --version                 print the version and exit
---llamacpp-url URL        repeatable, default http://127.0.0.1:8080, :8193 and :8194
+--llamacpp-url URL        repeatable, default http://127.0.0.1:8080
 --ollama-url URL          repeatable, default http://127.0.0.1:11434
 --no-ollama               skip Ollama URLs and discovered Ollama listeners
 --no-gpu                  disable local and remote GPU telemetry
@@ -95,12 +98,13 @@ frame and `--color` to keep terminal colours. `--width` and `--height` override 
 - Local NVIDIA readings need the driver and NVML. Linux also reads AMDGPU sysfs. The WDDM memory counters are vendor-neutral; with several
   adapters the shared figure belongs to the adapter with the most dedicated use.
 - InferDeck only sends GET requests and reads files; it never sends an inference request.
-- Remote host overview: an OpenSSH client on this computer and, on each Linux host, `python3` 3.7 or later (tested with
-  3.14), `/proc`
-  and `ss` (iproute2) for the listener discovery. GPU readings come from AMDGPU sysfs (other GPUs appear
-  without readings); GPU processes from DRM render-node fdinfo. Optional: `journalctl` for engines that log to
-  the journal, rootless `podman` for Gufo's container journal, `systemctl --user` for engine profiles. The probe
-  runs as the SSH user and sees only what that user may read.
+- [Remote Linux monitoring](host-overview.md#amd-strix-halo-over-ssh) uses an OpenSSH client on this computer.
+  The basic remote probe needs `python3` 3.7 or later (tested with 3.14) and access to `/proc`.
+  Automatic listener discovery uses `ss` (iproute2). To identify Gufo behind the bundled Linux loader,
+  the probe also needs Python 3.9 or later for [`Path.readlink()`](https://docs.python.org/3.9/library/pathlib.html#pathlib.Path.readlink).
+- The probe runs as the SSH user. GPU readings come from AMDGPU sysfs and GPU process data from DRM
+  render-node fdinfo. Optional tools include `journalctl` for system journals, rootless `podman` for
+  Gufo's container journal and `systemctl --user` for engine profiles.
 - Across four rounds on one remote inference host, median time to first token was 1.99 s with monitoring off and
   2.00 s with the SSH overview active. Median decode throughput was 100.8 and 100.7 tok/s, respectively. See
   "Cost" in [DESIGN.md](../DESIGN.md) for the measurement and what it used on both machines.

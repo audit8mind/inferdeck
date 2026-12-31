@@ -1,36 +1,55 @@
-# InferDeck 0.8.0
+# InferDeck 0.9.0
 
-InferDeck is a terminal monitor for local LLM inference on Linux and Windows. Watch prompt
-processing, decode, context use and GPU load together. The request history shows how much
-of each prompt the server reused and how long it took to produce the first token, where
-the engine reports those figures.
+**See what your local LLM inference servers are actually doing.**
 
-![InferDeck demo showing live decode, prompt reuse, GPU and CPU readings, and six completed requests](evidence/frames/inferdeck-0.8.0-demo.svg)
+Watch individual requests move from prefill to decode, track prompt cache reuse and
+observe hardware utilisation across multiple inference engines and machines.
 
-*The built-in demo uses synthetic data. Here the server has reused 95.3% of the prompt
-and is generating 15.2 tokens per second.*
+Windows and Linux. Python standard library. No permanent remote agent required.
+
+[![InferDeck on Strix Halo. Three requests decode while a fourth processes a 65,536-token prompt. The display then shows four decoders.](evidence/frames/inferdeck-0.9.0.gif)](evidence/frames/inferdeck-0.9.0.mp4)
+
+**[Watch the 26-second video in 1440p](evidence/frames/inferdeck-0.9.0.mp4)** · [Engine support](docs/engines.md) · [Strix Halo over SSH](docs/host-overview.md#amd-strix-halo-over-ssh) · [What's new](CHANGELOG.md)
+
+Follow request 54 as it finishes prefill. Watch the decode rate and DRAM bandwidth
+change as the other requests continue. This replay uses recorded Crucible counters and
+hardware rows from AMD Strix Halo, rendered with InferDeck 0.9.0. Host, port and
+model labels are anonymised.
 
 ## Quick start
 
-You need Python 3.12 or later and its standard library. A local start needs no configuration
-or SSH. Extract the ZIP and open a terminal in the directory containing `inferdeck.py`,
-or clone the repository.
+Use Python 3.12 or later. InferDeck uses only the standard library. A local start needs no
+configuration or SSH. Verify the ZIP against the SHA-256 digest supplied
+with it. Extract to a new directory and leave your previous installation and configuration
+in place. The default Git branch may contain a different version.
 
-```sh
-git clone https://github.com/audit8mind/inferdeck
-cd inferdeck
+**Windows PowerShell**
+
+```powershell
+Get-FileHash .\inferdeck-0.9.0.zip -Algorithm SHA256
+Expand-Archive .\inferdeck-0.9.0.zip -DestinationPath .
+Set-Location .\inferdeck-0.9.0
+python inferdeck.py --version
+python inferdeck.py --demo --once --width 120 --height 48
 ```
 
-Try the demo without connecting to a server, then start live monitoring. Use `python`
-in place of `python3` on Windows.
+**Linux**
 
 ```sh
-python3 inferdeck.py --demo
-python3 inferdeck.py
+sha256sum -c inferdeck-0.9.0.zip.sha256
+python3 -m zipfile -e inferdeck-0.9.0.zip .
+cd inferdeck-0.9.0
+python3 inferdeck.py --version
+python3 inferdeck.py --demo --once --width 120 --height 48
 ```
 
-Press `q` to quit the demo. To print the same view as the screenshot in a single frame, run
-`python3 inferdeck.py --demo --demo-at 38 --once --color --width 120 --height 25`.
+Expect `InferDeck 0.9.0`. The command-line demo uses synthetic data. Start it interactively with
+`python3 inferdeck.py --demo` and press `q` to quit. On Windows use `python` in place of
+`python3`. To use an existing configuration, review the [host setup](docs/host-overview.md)
+and keep private files outside the distribution. To roll back, run the earlier directory's
+copy with its own configuration.
+
+Start live local monitoring with `python3 inferdeck.py` after checking the following caveat.
 
 Ordinary monitoring uses HTTP GET requests. It never submits an inference job, but
 status requests can affect an idle timer. For an idle-sensitive gateway, read
@@ -59,9 +78,10 @@ as not reported, never shown as idle or zero.
 | Engine | Found by itself | What you see |
 | --- | --- | --- |
 | llama.cpp (`llama-server`) | yes | slots, cache reuse, context, live prefill and decode rates, each finished request |
-| Gufo | yes, on Linux | the same, with Gufo's own record of each request from its journal |
+| Gufo | yes, on Linux | slot progress, estimated context and polled history. A readable container journal adds final request timings and outcomes |
+| Crucible | on Linux | busy requests, observed decoders, KV allocation and evictions, live rates and completed turns |
 | Basalt | on Windows | live slots and rates, reuse, time to first token, expert hits, SSD and draft figures |
-| Strata, PolyStrata | on Windows, or by configured port on Linux | phase, progress, cache reuse and the engine's own record of each request |
+| Strata, PolyStrata | on Windows and Linux, including supported Python controllers | phase, progress, cache reuse and the engine's own record of each request |
 | NInfer | yes | locally, prompt, cached prefix and phase as polled. Over SSH, model IDs and status |
 | Ollama | yes (on Windows at its default port) | loaded models, their size and memory use |
 | other OpenAI-compatible servers | no, you name the port on a Linux host | model IDs and endpoint status |
@@ -84,18 +104,32 @@ python inferdeck.py --once --width 120 --height 30          # one plain-text fra
 ```
 
 The first command polls just that server. Without explicit URLs, `--no-discover` keeps
-the built-in addresses on ports 8080, 8193, 8194 and 11434. `--no-ollama` skips Ollama.
+the built-in addresses on ports 8080 and 11434. `--no-ollama` skips Ollama.
+
+**Upgrading from 0.8.0.** Ports 8193 and 8194 are no longer probed by default. Recognized
+processes on those ports are still discovered. For a custom proxy or a hidden process, pass
+`--llamacpp-url http://127.0.0.1:PORT` once per endpoint, substituting the actual port.
+
+The [host overview](docs/host-overview.md#following-experimental-profiles) explains
+how to follow changing services, configure authenticated telemetry and read the draft
+acceptance and cache counters. A process marked `unverified` has no inferred model or rate.
+An idle slot requires a fresh reading from the service.
 
 ## Keyboard controls
 
-Use `q` to quit and `p` to pause the display. In the detail view, `h` toggles recent requests
-and `e` toggles events. Press `r` to reset peaks and graphs, `+` or `-` to change the slot
-poll interval, `i` to switch views and `?` for help.
+Use `q` to quit, `p` to pause the display and `r` to reset peaks and graphs. Request
+history is preserved. Press `+` or `-` to change the slot polling interval and `i`
+to switch views when local detail is available. In the detail view, `h` toggles
+recent requests, `e` toggles events and `?` shows help.
 
 In an overview with a passive host, `h` opens gateway jobs and `e` opens Gufo completions.
 Use `[` for older pages and `]` for newer ones. Press the same letter again to return.
 
 ## Multi-host and passive monitoring
+
+**No server-side installation of InferDeck is required.** Monitor Linux hosts over SSH
+with a temporary probe running in memory under Python 3. No permanent agent, root
+access or additional open port is needed.
 
 Use [Two hosts in four steps](docs/host-overview.md#two-hosts-in-four-steps) to add a
 Linux machine over SSH. Start with [the example inventory](infrastructure.example.json).

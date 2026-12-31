@@ -26,7 +26,7 @@ import time
 import urllib.parse
 from ctypes import byref, c_double, c_int, c_longlong, c_size_t, c_uint, c_ulong, c_ulonglong, c_ushort, c_void_p, c_wchar_p, sizeof
 
-VERSION = '0.8.0'
+VERSION = '0.9.0'
 WINDOWS = sys.platform == 'win32'
 LINUX = sys.platform.startswith('linux')
 if WINDOWS:
@@ -71,12 +71,32 @@ def rate_text(value):
     return f'{value:.1f}' if value < 999.95 else f'{value:.0f}'      # 999.96 reads 1000, not 1000.0
 
 
-def percent(part, whole):
-    return None if part is None or not whole else 100.0*part/whole
+def reuse_percent(cached, total, digits=1):
+    """Reserve the two extremes for exact counts. Keep the result within six columns."""
+    if cached is None or not total or not 0 <= cached <= total:
+        return None
+    value = 100.0 * cached / total
+    text = f'{value:.{digits}f}%'
+    if 0 < cached < total:
+        if text == f'{100:.{digits}f}%':
+            precise = f'{value:.2f}%'
+            return precise if precise != '100.00%' else '>99.9%'
+        if text == f'{0:.{digits}f}%':
+            return '<0.1%' if value < 0.1 else f'{value:.1f}%'
+    return text
 
 
 def clock(wall):
-    return '—' if wall is None else datetime.datetime.fromtimestamp(wall).strftime('%H:%M:%S')
+    try:
+        return '—' if wall is None else datetime.datetime.fromtimestamp(wall).strftime('%H:%M:%S')
+    except (OSError, OverflowError, ValueError):
+        return '—'
+
+
+def completion_clock(row, offset):
+    if 'end_wall' in row:
+        return clock(row['end_wall'])
+    return clock(row['end'] + offset) if row.get('end') is not None else '—'
 
 
 def as_int(value):
@@ -450,13 +470,35 @@ def slot_values(raw):
     head = head[0] if isinstance(head, list) and head and isinstance(head[0], dict) else {}
     params = raw.get('params') if isinstance(raw.get('params'), dict) else {}
     processing = raw.get('is_processing')
-    return dict(id=raw.get('id'), task=as_int(raw.get('id_task')), n_ctx=as_int(raw.get('n_ctx')),
+    # A released slot may discard its request ID. This is not a server counter reset.
+    task = as_int(raw.get('id_task'))
+    released = processing is False and raw.get('id_task') == -1
+    return dict(id=raw.get('id'), task=task if task is not None and task >= 0 else None,
+                released=released, n_ctx=as_int(raw.get('n_ctx')),
                 processing=processing if isinstance(processing, bool) else None,
                 occupancy=as_int(raw.get('n_prompt_tokens')),               # prompt.tokens.size(): includes generated
                 processed=as_int(raw.get('n_prompt_tokens_processed')),     # new prompt tokens of this task
                 cached=as_int(raw.get('n_prompt_tokens_cache')),            # prompt tokens reused from the slot cache
                 decoded=as_int(head.get('n_decoded')), remain=as_int(head.get('n_remain')),
                 n_predict=as_int(params.get('n_predict', params.get('max_tokens'))))
+
+
+def gufo_context(values):
+    """Gufo reports the full prompt from admission onwards, not the number of occupied KV cells."""
+    if not values['processing']:
+        return
+    prompt = values['occupancy']
+    cached, fresh, decoded = values['cached'], values['processed'], values['decoded']
+    used = None
+    if prompt is not None and prompt >= 0:
+        values['input'] = prompt
+        if decoded is not None and decoded > 0:
+            used = prompt + decoded
+        elif decoded == 0 and cached is not None and fresh is not None and min(cached, fresh) >= 0:
+            if cached + fresh <= prompt:
+                used = cached + fresh
+    limit = values['n_ctx']
+    values['occupancy'] = used if limit is None or used is None or used <= limit else None
 
 
 class SlotTracker:
@@ -515,9 +557,9 @@ class SlotTracker:
               any(values.get(k) != previous.get(k) for k in ('processed', 'decoded'))):
             self.progress_at = now
         self.observed_at = now
-        if task is not None and task != self.task:
+        if task != self.task and (task is not None or values.get('released')):
             if self.task is not None and not self.done and self.busy_values:
-                # The next request began before an idle sample was seen: this one ended between two polls.
+                # A successor or a released slot can replace a task without its final counters.
                 finished.append(self._row(now, self.busy_values, None, None, end_seen=False))
             first = self.task is None
             self.task, self.done = task, not running
@@ -528,7 +570,7 @@ class SlotTracker:
             if running:
                 self.start_seen = bool(values.get('fresh')) or (
                     (values['processed'] or 0) == 0 and (values['decoded'] or 0) == 0)
-            elif phase == 'idle' and not first:
+            elif phase == 'idle' and not first and task is not None:
                 finished.append(self._row(now, None, values, 'unseen'))     # began and ended between two polls
         if task == self.task and running and not self.done:
             self.busy_values = values
@@ -558,6 +600,10 @@ class SlotTracker:
         busy = busy or {}
         cached, processed, decoded = busy.get('cached'), busy.get('processed'), busy.get('decoded')
         input_total = None if cached is None or processed is None or busy.get('decoded') in (None, 0) else cached+processed
+        if busy.get('gufo'):
+            input_total = busy.get('input')
+            if not end_seen:
+                status = 'ended'    # A poll cannot distinguish success, cancellation or a length stop.
         ctx_end = (idle or {}).get('occupancy') if idle else None
         output = decoded
         if ctx_end is not None and input_total is not None:
@@ -816,6 +862,7 @@ class HttpClient:
         self.host, self.port = parts.hostname, parts.port or 80
         self.base = parts.path.rstrip('/')
         self.connection = None
+        self.auth = None
         self.pending_since = None
         self.requests = 0
         self.ninfer_version = None       # NInfer names itself in a header of every reply, also while loading
@@ -839,7 +886,14 @@ class HttpClient:
                 self.connection.sock.settimeout(timeout)
                 self.pending_since = time.monotonic()
                 self.requests += 1
-                self.connection.request('GET', self.base+path)
+                if self.auth:
+                    headers = self.auth(self.connection.sock)
+                    if not headers:
+                        self.close()
+                        return 403, None, 'telemetry key or owner unavailable'
+                    self.connection.request('GET', self.base+path, headers=headers)
+                else:
+                    self.connection.request('GET', self.base+path)
                 response = self.connection.getresponse()
                 body = response.read()
                 self.ninfer_version = response.getheader('X-NInfer-Version')
@@ -950,6 +1004,7 @@ class LlamaCppSource:
             elif self.engine == 'Strata':                # live phase and finished requests: JSON /metrics, every poll
                 s_status, s_body, _ = self.client.get('/metrics', 5.0)
                 raw['strata'] = json_or_none(s_body) if s_status == 200 else None
+                raw['strata_status'] = s_status
         if status != 200:
             if status is None and error != 'timeout':
                 return raw                               # refused or unreachable: no second connect attempt
@@ -1050,6 +1105,10 @@ class LlamaCppSource:
         self.state, self.error = ('loading' if loading else 'online'), None
         received = raw.get('slots_received', now)
         if 'props' in raw:
+            if raw['props'][0] == 200 and isinstance(raw['props'][1], dict) and self.props:
+                old, new = self.props, raw['props'][1]
+                if any(old.get(k) and new.get(k) and old[k] != new[k] for k in ('model_path', 'model_alias')):
+                    self._restart(now)
             self.next_props = now+self.PROPS_EVERY
             if raw['props'][0] == 200 and isinstance(raw['props'][1], dict):
                 self.props = raw['props'][1]
@@ -1061,7 +1120,9 @@ class LlamaCppSource:
                 self.service = str(info['service'])
         if 'strata' in raw:
             self.strata = raw['strata'] if isinstance(raw['strata'], dict) else None
-            self.metrics_status = 'ok' if self.strata else 'unavailable (GET /metrics)'
+            self.metrics_status = ('ok' if self.strata and isinstance(self.strata.get('live'), dict)
+                                   else 'access denied' if raw.get('strata_status') in (401, 403)
+                                   else 'unavailable (GET /metrics)')
         self._identify(raw)
         self.last_engine = self.engine
         if 'pressure' in raw and raw['pressure'][0] is self.pressure_log:
@@ -1118,8 +1179,10 @@ class LlamaCppSource:
                 self._metrics(now, metrics)
                 self.metrics_status = 'ok'
             else:
-                self.metrics, self.metrics_status = None, ('disabled (start with --metrics)' if m_status in (501, 404)
-                                                           else f'unavailable ({m_status or m_error})')
+                self.metrics = None
+                self.metrics_status = ('access denied' if m_status in (401, 403)
+                                       else 'disabled (start with --metrics)' if m_status == 501
+                                       else f'unavailable ({m_status or m_error})')
         self._match_metrics(now)
         self._upgrade_history()
         self._push_series(now)
@@ -1129,7 +1192,9 @@ class LlamaCppSource:
         build = str((self.props or {}).get('build_info') or '')
         words = build.split()
         version = raw.get('ninfer_version')
-        if version or build.lower().startswith('ninfer'):
+        if raw.get('engine') == 'gufo' or (words and words[0].lower() == 'gufo'):
+            self.engine, self.engine_version = 'Gufo', None
+        elif version or build.lower().startswith('ninfer'):
             self.engine, self.engine_version = 'NInfer', version or (words[1] if len(words) > 1 else None)
         elif (words and words[0].lower() == 'basalt') or (self.service or '').lower() == 'basalt':
             self.engine, self.engine_version = 'Basalt', words[1] if len(words) > 1 else None
@@ -1315,6 +1380,7 @@ class LlamaCppSource:
     def _slots(self, now, slots, stats=None):
         if self.engine == 'Basalt':
             slots = stats = [s for s in slots if isinstance(s, dict) and type(s.get('id')) is int]
+        gufo = self.engine == 'Gufo'
         parsed = [values for values in map(slot_values, slots) if values is not None]
         for values in parsed:
             tracker = self.trackers.get(values['id'])
@@ -1322,6 +1388,12 @@ class LlamaCppSource:
                 self.emit(now, 'warn', f'{self.engine} {self.label}: task ids went back (server restarted)')
                 self._restart(now)
                 break
+        if gufo:
+            # A new counter epoch does not change the engine that supplied this sample.
+            self.engine = 'Gufo'
+            for values in parsed:
+                values['gufo'] = True
+                gufo_context(values)
         parsed = self.adapter.apply(parsed, stats, self.engine)     # engines without task ids; a no-op for llama.cpp
         seen = set()
         for values in parsed:
@@ -1483,6 +1555,9 @@ class LlamaCppSource:
                 and self.slots_at is not None and now - self.slots_at <= 15)
         if not live:
             view.update(recent_rates={}, waiting=None)
+        elif strata and self.metrics_status == 'ok' and os.path.isfile(os.path.join(os.path.dirname(__file__), 'host_probe.py')):
+            from host_probe import strata_detail
+            view['detail'] = strata_detail(self.strata, getattr(self, 'draft_mode', None))
         for key in sorted(self.trackers, key=lambda k: (k is None, k if isinstance(k, int) else 0)):
             slot = self._slot_view(now, self.trackers[key])
             if not live:
@@ -1516,6 +1591,7 @@ class LlamaCppSource:
                     phase_elapsed=None if tracker.phase_since is None else now-tracker.phase_since,
                     task_elapsed=None if tracker.since is None or not running else now-tracker.since,
                     start_seen=tracker.start_seen, n_ctx=values.get('n_ctx'), occupancy=values.get('occupancy'),
+                    context_estimate=bool(running and values.get('gufo') and values.get('occupancy') is not None),
                     cached=cached, processed=processed, decoded=decoded, remain=remaining if running else None,
                     n_predict=limit, input=None, input_basis=None, input_partial=None, input_approx=False, progress=None,
                     new_total=None, ttft=None, ttft_exact=False, last=None, task_elapsed_exact=False,
@@ -1529,7 +1605,9 @@ class LlamaCppSource:
             view['unchanged'] = None
         if not running:
             view['last'] = next((dict(row) for row in self.history if row['task'] == tracker.task), None)
-            if view['last'] is None and tracker.task is None and self.history:
+            if values.get('released'):
+                view['last'] = next((dict(row) for row in self.history if row.get('slot') == tracker.id), None)
+            elif view['last'] is None and tracker.task is None and self.history:
                 view['last'] = dict(self.history[0])     # requests from before InferDeck started (server-reported)
             return view
         if record and record.get('input') is not None:
@@ -1789,27 +1867,37 @@ class WindowsSystem:
         total = (sample[1]-last[1])+(sample[2]-last[2])          # kernel time includes idle time
         return None if total <= 0 else max(0.0, min(100.0, 100.0*(1-(sample[0]-last[0])/total)))
 
-    def listening_pids(self):
-        """{port: pid} for listening TCP sockets (IPv4 and IPv6)."""
+    def listening_pids(self, peer_port=None):
+        """Listener PIDs or the server PID for a connected IPv4 loopback peer."""
         result = {}
+        ambiguous = set()
         # MIB_TCPROW_OWNER_PID: state, local addr, local port @8, remote addr, remote port, pid @20 (24 bytes).
         # MIB_TCP6ROW_OWNER_PID: local addr[16], scope id, local port @20, remote addr[16], scope id, remote port,
         # state, pid @52 (56 bytes).
         for family, row_size, port_offset, pid_offset in ((socket.AF_INET, 24, 8, 20), (23, 56, 20, 52)):
+            if peer_port and family != socket.AF_INET:
+                continue
+            table = 4 if peer_port else 3  # TCP_TABLE_OWNER_PID_CONNECTIONS or LISTENER
             size = wintypes.DWORD(0)
-            self.iphlpapi.GetExtendedTcpTable(None, byref(size), False, family, 3, 0)   # TCP_TABLE_OWNER_PID_LISTENER
+            self.iphlpapi.GetExtendedTcpTable(None, byref(size), False, family, table, 0)
             if not size.value:
                 continue
             buffer = ctypes.create_string_buffer(size.value+4096)
             size.value += 4096
-            if self.iphlpapi.GetExtendedTcpTable(buffer, byref(size), False, family, 3, 0) != 0:
+            if self.iphlpapi.GetExtendedTcpTable(buffer, byref(size), False, family, table, 0) != 0:
                 continue
             raw = buffer.raw
             for index in range(int.from_bytes(raw[:4], 'little')):
                 row = 4+index*row_size
+                if peer_port and (raw[row+4:row+8] != socket.inet_aton('127.0.0.1') or
+                                  raw[row+12:row+16] != socket.inet_aton('127.0.0.1') or
+                                  int.from_bytes(raw[row+16:row+18], 'big') != peer_port):
+                    continue
                 port = socket.ntohs(int.from_bytes(raw[row+port_offset:row+port_offset+4], 'little') & 0xFFFF)
-                result.setdefault(port, int.from_bytes(raw[row+pid_offset:row+pid_offset+4], 'little'))
-        return result
+                pid = int.from_bytes(raw[row+pid_offset:row+pid_offset+4], 'little')
+                if result.setdefault(port, pid) != pid:
+                    ambiguous.add(port)
+        return {port: pid for port, pid in result.items() if port not in ambiguous}
 
     def _memory_of(self, handle):
         counters = _ProcessMemoryCounters()
@@ -1879,7 +1967,7 @@ class WindowsSystem:
         finally:
             self.kernel32.CloseHandle(snapshot)
 
-    def image_name(self, pid):
+    def image_name(self, pid, full=False):
         """File name of a process image, or None (no access, or the process is gone)."""
         handle = self.kernel32.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
@@ -1887,7 +1975,9 @@ class WindowsSystem:
         try:
             size = wintypes.DWORD(1024)
             name = ctypes.create_unicode_buffer(1024)
-            return os.path.basename(name.value) if self.kernel32.QueryFullProcessImageNameW(handle, 0, name, byref(size)) else None
+            if self.kernel32.QueryFullProcessImageNameW(handle, 0, name, byref(size)):
+                return name.value if full else os.path.basename(name.value)
+            return None
         finally:
             self.kernel32.CloseHandle(handle)
 
@@ -2138,8 +2228,9 @@ class Nvml:
 
 # ---------------------------------------------------------------- monitor: state, peaks, events, threads
 
-SERVER_IMAGES = re.compile(r'^(llama-server|ninfer-serve)(\.exe)?$', re.I)     # processes found without configuration
-PYTHON_ENGINES = re.compile(r'^(strata(-poly)?|basalt)(\.exe)?$', re.I)
+STRATA_NAMES = r'(?:strata(?:-poly|-nemochonk)?|polystrata|basalt)'
+SERVER_IMAGES = re.compile(r'^(?:llama-server|ninfer-serve|gufo|' + STRATA_NAMES + r')(\.exe)?$', re.I)
+PYTHON_ENGINES = re.compile('^' + STRATA_NAMES + r'(\.exe)?$', re.I)
 PYTHON_IMAGES = re.compile(r'^pythonw?[0-9.]*(\.exe)?$', re.I)
 
 
@@ -2152,10 +2243,43 @@ def strata_engines(listeners, table):
         name = (table.get(pid) or (None, None))[1]
         if not name or not PYTHON_IMAGES.match(name):
             continue
-        children = sorted(child for child, (parent, image) in table.items() if parent == pid and PYTHON_ENGINES.match(image or ''))
-        if children:
-            result[pid] = (children[-1], table[children[-1]][1])
+        children = [(child, image) for child, (parent, image) in table.items()
+                    if parent == pid and PYTHON_ENGINES.fullmatch(image or '')]
+        if len(children) == 1:
+            result[pid] = children[0]
     return result
+
+def local_auth(system, pid, port, rule, worker=None):
+    """Only a discovered local Windows server may receive this port's token.
+    The listener and server side of the established connection must match."""
+    def headers(sock):
+        try:
+            peer = sock.getpeername()
+            if peer[0] != '127.0.0.1' or peer[1] != port:
+                return None
+            path = system.image_name(pid, full=True)
+            if not path or os.path.normcase(path) != os.path.normcase(rule['executable']):
+                return None
+            if system.listening_pids(peer_port=sock.getsockname()[1]).get(port) != pid:
+                return None
+            ports = system.listening_pids()
+            if {p for p, owner in ports.items() if owner == pid} != {port}:
+                return None
+            if worker is not None:
+                if strata_engines({pid}, system.process_table()).get(pid) != worker:
+                    return None
+            elif not SERVER_IMAGES.fullmatch(os.path.basename(path)):
+                return None
+            with open(os.path.expanduser(rule['key_file']), encoding='ascii') as stream:
+                raw = stream.read(8194)
+            key = raw.strip()
+            if len(raw) <= 8193 and key and len(key) <= 8192 and key.isprintable():
+                return {'Authorization': 'Bearer ' + key}
+        except (OSError, ValueError):
+            pass
+        return None
+    return headers
+
 
 class Peak:
     """A session extreme with the time it was observed (snapshot values are shown separately)."""
@@ -2184,6 +2308,7 @@ class Monitor:
         self.inventory = getattr(options, 'inventory', None)
         self.hybrid_only = getattr(options, 'hybrid_only', False)
         self.hosts = []
+        self.unknown = []
         self.overview_available = os.path.isfile(os.path.join(os.path.dirname(__file__), 'infrastructure.py'))
         probe_options = dict(discover=not options.no_discover, read_logs=not options.no_server_log,
                              include_gpu=not options.no_gpu, include_cpu_sensors=not options.no_cpu_sensors,
@@ -2199,7 +2324,8 @@ class Monitor:
         self.local_probe = bool(getattr(options, 'local_probe', False)) and self.overview_available
         if self.local_probe:
             from infrastructure import RemoteHost
-            self.hosts.insert(0, RemoteHost(dict(name=self.host_name, local=True, endpoints=[], discover_engine_logs=True),
+            self.hosts.insert(0, RemoteHost(dict(name=self.host_name, local=True, endpoints=[], discover_engine_logs=True,
+                                                 discovery_keys=(self.inventory or {}).get('discovery_keys', {})),
                                             LlamaCppSource, parse_prometheus, **probe_options))
         self.host_trends = None
         if self.overview_available:
@@ -2220,7 +2346,10 @@ class Monitor:
         self.default_sources = {id(source) for source in self.sources
                                 if getattr(options, 'default_ollama' if isinstance(source, OllamaSource) else 'default_llamacpp', False)}
         explicit_ports = {s.port for s in self.sources if id(s) not in self.default_sources and loopback_url(s.url)}
-        self.sources = [s for s in self.sources if id(s) not in self.default_sources or s.port not in explicit_ports]
+        # Do not send an anonymous default poll to a port awaiting owner verification.
+        protected = {int(p) for p in (self.inventory or {}).get('discovery_keys', {})}
+        self.sources = [s for s in self.sources if id(s) not in self.default_sources
+                        or s.port not in explicit_ports | protected]
         self.default_sources.intersection_update(map(id, self.sources))
         self.reserved_ports = set()
         self.first_scan = threading.Event()
@@ -2455,6 +2584,9 @@ class Monitor:
             for key in [k for k in self.peaks if k.endswith(str(source.port)) and k.startswith('proc')]:
                 del self.peaks[key]
             if isinstance(source, LlamaCppSource):
+                flags = (info or {}).get('argv') or []
+                source.draft_mode = next((arg[2:].upper() for arg in flags
+                                          if re.fullmatch(r'--(?:dmtp|dflash)\d*', arg)), None)
                 source.pressure_log = source.ram_reports = None
                 if (not self.options.no_server_log and engine and
                         str(info.get('name') or '').lower() in ('strata-poly', 'strata-poly.exe')):
@@ -2466,7 +2598,10 @@ class Monitor:
                             at, level, text, key=('poly-ram', port))
                         source.next_pressure = 0.0
             if pid == old:
-                continue                                 # only the engine child changed
+                if isinstance(source, LlamaCppSource):
+                    # The controller can swap models without dropping its socket.
+                    source._restart(now)
+                continue
             if old is not None and isinstance(source, LlamaCppSource):
                 source.on_process_change(now, old, pid)
             if isinstance(source, LlamaCppSource) and not source.log_manual and not self.options.no_server_log:
@@ -2554,18 +2689,23 @@ class Monitor:
         runs a Strata engine as its child counts as a server too (`engines`, see strata_engines). A discovered
         source is dropped again once its server is gone. `ports` is {port: pid}, `names` {pid: image name};
         returns the sources added."""
+        owners = collections.Counter(ports.values())
         engines = engines or {}
+        rules = (self.inventory or {}).get('discovery_keys', {})
 
-        def server(pid):
+        def server(pid, port):
             name = names.get(pid)
-            return (bool(name and SERVER_IMAGES.match(name)) or pid in engines
+            if owners[pid] != 1 and (pid in engines or str(port) in rules):
+                return False
+            return (bool(name and SERVER_IMAGES.fullmatch(name)) or pid in engines
                     or (not self.options.no_ollama and (name or '').lower() in ('ollama', 'ollama.exe')))
 
         for source in [s for s in self.sources if getattr(s, 'discovered', False)]:
             owner = ports.get(source.port)
             if owner is None and source.state != 'offline' and not self.local_probe:
                 continue                       # one listener snapshot can miss a restarting process
-            if server(owner) and getattr(source, 'listener_pid', None) == owner:
+            if (server(owner, source.port) and getattr(source, 'listener_pid', None) == owner
+                    and getattr(source, 'auth_worker', None) in (None, engines.get(owner))):
                 continue
             source.retired = True
             # Its finished requests stay listed (a stopped local server keeps its history for hours) until a server on
@@ -2588,7 +2728,7 @@ class Monitor:
                    and not (id(source) in self.default_sources and source.port in self.reserved_ports)}
         added = []
         for port, pid in sorted(ports.items()):
-            if port in covered or not server(pid):
+            if port in covered or not server(pid, port):
                 continue
             address = (addresses or {}).get(port, '127.0.0.1')
             url = f'http://[{address}]:{port}' if ':' in address else f'http://{address}:{port}'
@@ -2596,6 +2736,10 @@ class Monitor:
                 source = OllamaSource(url, 2.0, self.event)
             else:
                 source = LlamaCppSource(url, self.interval, None, self.event)
+            rule = rules.get(str(port))
+            if rule and self.windows and isinstance(source, LlamaCppSource):
+                source.auth_worker = engines.get(pid)
+                source.client.auth = local_auth(self.windows, pid, port, rule, source.auth_worker)
             source.discovered = True
             source.listener_pid = pid
             old = self.retired.pop(port, None)
@@ -2736,7 +2880,17 @@ class Monitor:
                 del self.listener_names[pid]
             # A Strata server is a Python listener with a strata engine child: only then is the process list read.
             python = any(PYTHON_IMAGES.match(self.listener_names.get(pid) or '') for pid in listeners)
-            self.engines = strata_engines(listeners, self.windows.process_table()) if python else {}
+            table = self.windows.process_table() if python or not self.options.no_discover else {}
+            unique = {pid for pid, count in collections.Counter(ports.values()).items() if count == 1}
+            self.engines = strata_engines(unique, table) if python else {}
+            if not self.options.no_discover and self.overview_available:
+                from host_probe import ENGINE_HINT
+                bound = {pid: port for port, pid in ports.items()}
+                known = {child for child, _ in self.engines.values()}
+                self.unknown = [(bound.get(pid), pid, image) for pid, (_, image) in table.items()
+                                if pid not in known and image and ENGINE_HINT.search(image)
+                                and not (pid in bound and SERVER_IMAGES.match(image))
+                                and not image.lower().startswith('ollama')][:12]
             if not self.options.no_discover:
                 with self.lock:
                     added = self.discover(now, ports, self.listener_names, self.engines)
@@ -2807,7 +2961,7 @@ class Monitor:
             adapters = (self.gpu_memory or {}).get('adapters') or {}
             adapter = max(adapters.values(), key=lambda a: a['dedicated'], default=None)
             snap = dict(now=now, wall_offset=self.wall_offset(), started=self.started, gpus=gpus,
-                        discover=not self.options.no_discover,
+                        discover=not self.options.no_discover, unknown=self.unknown,
                         local_host=self.host_name if self.overview_available else None, overview_default=bool(self.inventory),
                         memory_at=self.last_memory_at, gpu_at=self.last_gpu_at, sensors_at=self.sensors_at, hosts=[],
                         system=dict(self.system), own=dict(self.own), processes=processes, servers=servers,
@@ -3079,7 +3233,7 @@ GREEN, YELLOW, RED, CYAN, BLUE, MAGENTA, GREY, WHITE = ('\x1b[32m', '\x1b[33m', 
 SPARK = '▁▂▃▄▅▆▇█'
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 PHASE_STYLE = dict(prefill=(YELLOW, 'PREFILL'), decode=(GREEN, 'DECODE'), idle=(GREY, 'IDLE'),
-                   busy=(MAGENTA, 'BUSY'), unknown=(MAGENTA, 'UNKNOWN'), loading=(YELLOW, 'LOADING'))
+                   busy=(MAGENTA, 'BUSY'), paused=(MAGENTA, 'PAUSED'), unknown=(MAGENTA, 'UNKNOWN'), loading=(YELLOW, 'LOADING'))
 
 
 def visible(text):
@@ -3334,7 +3488,8 @@ def grid_text(label, now, cells, detail=''):
     return text + (f'   {detail}' if detail else '')
 
 
-ENGINE_NAMES = {'gufo': 'Gufo', 'strata': 'Strata', 'ninfer': 'NInfer', 'ollama': 'Ollama', 'polystrata': 'PolyStrata', 'basalt': 'Basalt'}
+ENGINE_NAMES = {'gufo': 'Gufo', 'strata': 'Strata', 'ninfer': 'NInfer', 'ollama': 'Ollama', 'polystrata': 'PolyStrata',
+                'basalt': 'Basalt', 'crucible': 'Crucible'}
 
 # The firmware limits of an AMD APU by their counter (`throttle_residency_*` in amdgpu's gpu_metrics): the package
 # power limits (sustained, slow and fast average) and the temperature limits.
@@ -3595,14 +3750,15 @@ def host_led_rows(host, width, ghost):
         glyph = led_temperature(temp, colour, ghost)
         thermal.append([f'{line} {suffix:<5}' for line, suffix in zip(glyph, [label, '°C', ''])])
     fields = []
-    endpoints = host['endpoints']
+    # Embedding and helper services stay on one line, even with an explicit port list.
+    endpoints = [ep for ep in host['endpoints'] if not (ep.get('cpu_helper') or ep.get('embedding'))]
     if host.get('led_ports') is not None:
         # The configured led_ports choose and order the LED endpoints; the slot tables below still list every endpoint.
         # Fixed by configuration, so the grid never moves with what a server is doing.
         order = {port: i for i, port in enumerate(host['led_ports'])}
         # Running test servers found by discovery follow the configured ones; embedding and image servers do not.
         tests = [ep for ep in endpoints if ep.get('discovered') and not ep.get('gone') and ep.get('port') not in order
-                 and not ep.get('embedding') and not ep.get('image')]
+                 and not ep.get('image')]
         endpoints = sorted((ep for ep in endpoints if ep.get('port') in order), key=lambda ep: order[ep['port']]) + tests
     shown = [ep for ep in endpoints if ep.get('slots') and not (ep.get('standby') or ep.get('no_profile')
              or (ep.get('discovered') and ep.get('gone')))]
@@ -3615,14 +3771,21 @@ def host_led_rows(host, width, ghost):
             phase = slot.get('activity') or slot.get('phase')
             busy = slot.get('observed', slot.get('running'))
             label = (f':{ep["port"]} ' if ep.get('port') else f'{ep["name"]} ') if several else ''
+            unit = ''
             if busy and phase in ('prefill', 'decode'):
                 colour = GREEN if phase == 'decode' else COLD_BLUE if hard_cold_prefill(slot) else YELLOW
-                glyph, caption = led_number(slot.get(phase + '_rate'), colour, ghost), phase.upper()
+                value = slot.get(phase + '_rate')
+                if value is not None and value >= 9999.5 and ep.get('request_mode'):
+                    value = None        # the LED has four digits, never clamp a measurement
+                glyph, caption = led_number(value, colour, ghost), phase.upper()
+                unit = '~tok/s'
             else:
                 glyph = led_number(None, GREY, ghost)
                 caption = 'IDLE' if busy is False else (phase or 'unknown').upper()
-            rate = busy and phase in ('prefill', 'decode')
-            fields.append((glyph, [caption, '~tok/s' if rate else '', f'{label}#{slot["id"]}']))
+            identity = slot.get('request_label')
+            if identity is None:
+                identity = f'#{slot["id"]}' if slot.get('id') is not None else '—'
+            fields.append((glyph, [caption, unit, f'{label}{identity}']))
     # Thermals keep their place on the right of the first row. Every slot keeps its field: the fields share one
     # width and fill a fixed grid, row by row in slot order, so only the window width decides where a field sits.
     right = []
@@ -3665,6 +3828,7 @@ def reserve_colour(value):
 
 
 RECENT_ROWS = 10                    # finished requests per endpoint; the block keeps this height
+PAST_ROWS = 3                       # shared display limit for retired servers and standby profiles
 RECENT_ROWS_MIN = 3                 # a short window shrinks every history down to this before any LED display goes
 
 
@@ -3732,23 +3896,45 @@ def row_timing(row):
     return '—'
 
 
+def draft_percent(row):
+    value = row.get('acceptance_pct')
+    if type(value) in (int, float) and 0 <= value <= 100:
+        return f'{value:.1f}%'
+    accepted, offered = row.get('drafts') or (None, None)
+    if type(accepted) is int and type(offered) is int and offered > 0 and 0 <= accepted <= offered:
+        return f'{accepted/offered:.1%}'
+    return None
+
+
+def first_token_text(seconds):
+    if seconds is not None and 0 < seconds < 1:
+        return '<1 ms' if seconds < .001 else f'{seconds * 1000:.0f} ms'
+    return duration(seconds) if seconds is not None else '—'
+
+
 def recent_table_rows(recent, width, wall_offset=0.0):
     """Finished requests as an aligned table: header first, then one row per request (newest first), and where
     the rows come from (named once, in the header). A normal end leaves the first column empty; it names only
     other outcomes (length, limit, cancel, ...). A terminal narrower than the header gets the two-line form."""
     header = (f'    {"result":<6} {"ended":>8} {"req":>7} {"dur":>8} {"prompt":>7} {"reuse":>8} {"fresh":>7}'
               f' {"prefill":>8} {"output":>7} {"decode":>7} {"TTFT":>7}')
+    drafts = visible(header) + 8 <= width and any(draft_percent(row) for row in recent)
+    if drafts:
+        header += '   draft'
+    per_pass = visible(header) + 8 <= width and any('decoders_per_pass' in row for row in recent)
+    if per_pass:
+        header += '  D/pass'
     rows = []
     for row in recent:
         status = result_word(row)
         timing = row_timing(row)
-        ended = clock(row['end'] + wall_offset) if row.get('end') is not None else '—'
+        ended = completion_clock(row, wall_offset)
         if row.get('kind') == 'image':
             rows.append(f'    {status:<6} {ended:>8} {task_text(row["task"]):>7} {timing:>8}  {image_details(row)}')
             continue
-        share = percent(row.get('cached'), row.get('input'))
+        share = reuse_percent(row.get('cached'), row.get('input')) or '—'
         kind = row_prefill_kind(row)
-        cached = f"{'—' if share is None else f'{share:.1f}%':>6} {PREFILL_KIND_STYLE[kind]}{kind}{RESET}"
+        cached = f"{share:>6} {PREFILL_KIND_STYLE[kind]}{kind}{RESET}"
         new, output = tok(row.get('new')), tok(row.get('output'))
         if row.get('source') == 'slots' and row.get('input') is None:
             new = ('≥' + new) if row.get('new') else '—'
@@ -3766,7 +3952,12 @@ def recent_table_rows(recent, width, wall_offset=0.0):
         first = row.get('engine_first_token_s')
         line = (f'    {status:<6} {ended:>8} {task_text(row["task"]):>7} {timing:>8}'
                 f' {tok(row.get("input")):>7} {cached} {new:>7} {prefill} {output:>7} {rate("decode"):>7}'
-                f' {"—" if first is None else duration(first):>7}')
+                f' {first_token_text(first):>7}')
+        if drafts:
+            line += f" {draft_percent(row) or '—':>7}"
+        if per_pass:
+            measured = row.get('decoders_per_pass')
+            line += f' {measured:>7.2f}' if measured is not None else '       —'
         if row.get('repeat_coverage') is not None and visible(line) + 16 <= width:
             line += f'  repeat {row["repeat_coverage"]:.1%}'
         rows.append(line)
@@ -4030,8 +4221,47 @@ def hybrid_journal(frame, hybrid, page, width):
                   f"   cached {tok(e.get('cached_tokens'))}   fresh {tok(e.get('prefill_tokens'))}")
 
 
+def slot_count_text(slots):
+    if slots is None:
+        return ''
+    observed = [s.get('observed', s.get('running')) for s in slots]
+    busy = None if None in observed else sum(observed)
+    return f'   {tok(busy)}/{len(slots)} busy'
+
+
+def auxiliary_timing(last, offset):
+    if last is None:
+        return ''
+    elapsed = last.get('server_elapsed')
+    timing = '—' if elapsed is None else f'{elapsed*1000:.0f} ms' if elapsed < 10 else duration(elapsed)
+    return (f'   {GREY}last{RESET} {completion_clock(last, offset)}   {timing}'
+            f'   {tok(last.get("input"))} tokens')
+
+
+def served_names(model, budget):
+    """Keep the distinguishing part of a second served name within the title."""
+    if budget <= 0 or model == '—':
+        return ''
+    if len(model) <= budget:
+        return model
+    primary, *aliases = model.split(', ')
+    suffix = ''
+    if aliases:
+        suffix = f' (+{len(aliases)})'
+        if len(aliases) == 1:
+            other = aliases[0]
+            shared = os.path.commonprefix((primary, other))
+            tail = ', …' + other[len(shared):]
+            if shared and len(other) > len(shared) and len(primary + tail) <= budget:
+                return primary + tail
+        if len(suffix) >= budget:
+            suffix = ''
+    room = budget - len(suffix)
+    return (primary if len(primary) <= room else primary[:room-1] + '…') + suffix
+
+
 def infrastructure_frame(snap, width, height, ui):
-    """The host overview. Every finished-request table has the same fixed height, whatever the window size."""
+    """The host overview. Active endpoints share a row budget. Past has its own display limit."""
     frame, _ = _infrastructure_lines(snap, width, height, ui, RECENT_ROWS)
     # A short window first gives up the detail rows of slots without data (all —), from the bottom up.
     for row in [r for r in reversed(frame.rows) if r[3] == 'slot-detail:empty']:
@@ -4039,20 +4269,30 @@ def infrastructure_frame(snap, width, height, ui):
             break
         frame.rows.remove(row)
     # In a short window every history first shrinks, one row at a time for all endpoints alike, down to
-    # RECENT_ROWS_MIN rows; only then does any LED display go. The LEDs are the instrument's character.
+    # RECENT_ROWS_MIN rows. The LEDs are the instrument's character.
     for index in range(RECENT_ROWS - 1, RECENT_ROWS_MIN - 1, -1):
         if len(frame.rows) < height:
             break
         frame.rows = [r for r in frame.rows if not (isinstance(r[3], str) and r[3].startswith('recent:')
                                                     and not r[3].endswith(':title') and r[0] >= 4.2 + index / 100 - 1e-9)]
+    # If both hosts together overflow by only one or two lines, one less
+    # history row per host saves a complete three-line LED group. Keep the
+    # same budget for every endpoint, independent of activity.
+    if len(frame.rows) >= height:
+        shorter = [r for r in frame.rows if not (isinstance(r[3], str) and r[3].startswith('recent:')
+                                                 and r[0] >= 4.2 + (RECENT_ROWS_MIN - 1) / 100 - 1e-9)]
+        if len(shorter) < height and len(frame.rows) - len(shorter) >= 2:
+            frame.rows = shorter
     # Drop complete three-line displays in short windows, leaving room for the endpoint states.
     for group in dict.fromkeys(r[3] for r in reversed(frame.rows) if isinstance(r[3], tuple)):
         if len(frame.rows) < height:
             break
         frame.rows = [r for r in frame.rows if r[3] != group]
-    footer = 'i local detail   p pause   q quit     — unavailable'
+    footer = 'r reset   p pause   q quit     — unavailable'
+    if not snap.get('hybrid_only'):
+        footer = 'i local detail   ' + footer
     if any((h.get('hybrid') or {}).get('passive') for h in snap['hosts']):
-        footer = 'h jobs   e Gufo   [ older   ] newer   p pause   q quit   — unavailable'
+        footer = 'h jobs   e Gufo   [ older   ] newer   r reset   p pause   q quit   — unavailable'
     return frame.lines(width, height, [f'{GREY}{footer}{RESET}'])
 
 
@@ -4070,7 +4310,9 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
 
     def endpoint(label, state, model, slots, rates, history, pool, age=None, model_file=None, image=False,
                  strata=False, outside=None, embedding=False, alternatives=(), switching=None, client=None,
-                 boundaries=(), shown_label=None, ram_reports=None):
+                 boundaries=(), shown_label=None, ram_reports=None, queued=None,
+                 request_mode=False, crucible_pool=None, kv_warning=None, cpu_helper=False, detail=None,
+                 telemetry=None):
         colour = GREEN if state in ('ready', 'ready · image generation', 'ready · embeddings') else YELLOW
         if switching:
             state, colour = f'switching to {switching}', YELLOW
@@ -4078,31 +4320,30 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         if embedding and state.startswith('ready'):
             state = 'ready'                     # the title already says Embeddings
         state = state.replace(' · ', ', ')      # `ready, metrics unavailable`: fields stay three spaces apart
-        model = ''.join(c for c in (model or '—') if c.isprintable())
-        model_text = model
+        model = printable_model(model or '—')
         # One status line: state, slot occupancy, whether this computer reaches the endpoint, the served names.
-        busy_text = ''
-        if slots is not None:
-            busy = [s for s in slots if s.get('observed', s.get('running')) is True]
-            count = len(busy) if all(s.get('observed') is not None for s in slots) else None
-            busy_text = f'   {tok(count)}/{len(slots)} busy'
+        busy_text = slot_count_text(slots)
+        if queued is not None:
+            busy_text += f'   {tok(queued)} queued'
+        if telemetry is not None:
+            busy_text += f'   decoders {tok(telemetry.get("active_decoders"))}'
+            if telemetry.get('metrics_warning'):
+                busy_text += f'   {YELLOW}{telemetry["metrics_warning"]}{RESET}'
+            elif telemetry.get('gauge_fields'):
+                busy_text += '   metrics fallback'
+        if kv_warning:
+            busy_text += f'   {YELLOW}{kv_warning}{RESET}'
         client_part = f'   {client_text(client, STALE_SECONDS)}' if client else ''
-        title = (f'  {shown_label or BOLD + label + RESET}   {colour}{state}{RESET}{sampled}{busy_text}{client_part}'
-                 + (f'   {model_text}' if model != '—' else ''))
-        if ram_reports:
-            title += f'   {GREY}RAM reports {ram_reports}{RESET}'
+        title = f'  {shown_label or BOLD + label + RESET}   {colour}{state}{RESET}{sampled}{busy_text}{client_part}'
+        reports = f'   {GREY}RAM reports {ram_reports}{RESET}' if ram_reports else ''
+        names = served_names(model, width - visible(title + reports) - 3)
+        title += (f'   {names}' if names else '') + reports
         recent = sorted((r for r in history if r.get('end') is not None and r.get('status') not in ('lost', 'unseen')),
                         key=lambda r: r['end'], reverse=True)
-        if embedding:
-            # Embedding requests last milliseconds: one fixed line with the last request, whatever the activity.
+        if embedding or cpu_helper:
+            # Auxiliary services keep one status line, with timing only for an observed request.
             last = recent[0] if recent else None
-            summary = ''
-            if last is not None:
-                elapsed = last.get('server_elapsed')
-                timing = '—' if elapsed is None else f'{elapsed*1000:.0f} ms' if elapsed < 10 else duration(elapsed)
-                summary = (f'   {GREY}last{RESET} {clock(last["end"] + snap["wall_offset"])}   {timing}'
-                           f'   {tok(last.get("input"))} tokens')
-            frame.add(2, title + summary)
+            frame.add(2, title + auxiliary_timing(last, snap['wall_offset']))
             return
         frame.add(2, title)
         if alternatives:
@@ -4111,7 +4352,48 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         if model_file and model_file != model:
             filename = ''.join(c for c in model_file if c.isprintable())
             frame.add(3, f'    Weights  {filename}')
-        if pool is not None:
+        if detail:
+            frame.add(3, '    ' + speculation_line(detail))
+        if crucible_pool is not None:
+            tokens = crucible_pool.get('tokens') or {}
+            sessions = crucible_pool.get('sessions') or {}
+            total, active = tokens.get('total_tokens'), tokens.get('active_tokens')
+            share = active / total if type(active) in (int, float) and type(total) in (int, float) and total else None
+            fill = f'{bar(share, 12, CYAN)} ' if width >= 100 and share is not None else ''
+            age_label = ''
+            if telemetry and 'pool_age' in telemetry:
+                seconds = telemetry['pool_age']
+                age_label = f'{"current" if seconds <= 1 else "sample"} {seconds:.1f}s  '
+            pool_title = f'    Shared KV pool  {age_label}'
+            allocation = (f'active {tok(active)} / {tok(total)} tokens'
+                          f' · cached {tok(tokens.get("cached_tokens"))} · free {tok(tokens.get("free_tokens"))}')
+            if visible(pool_title + fill + allocation) > width:
+                fill = ''
+            frame.add(3, pool_title + fill + allocation)
+            segments = crucible_pool.get('segments') or {}
+            if segments:
+                line = (f'    Sessions {tok(sessions.get("active_streams"))}/{tok(sessions.get("max_streams"))}'
+                        f' · segments {tok(segments.get("allocated_segments"))}/{tok(segments.get("max_segments"))}'
+                        + (f' · {tok(sessions.get("paused_count"))} paused' if sessions.get('paused_count') else '')
+                        + (f' · {segments["pressure_state"]}' if segments.get('pressure_state') else ''))
+                if 'allocated_bytes' in segments and 'max_bytes' in segments:
+                    size = f' · KV {segments["allocated_bytes"]/2**30:.2f}/{segments["max_bytes"]/2**30:.2f} GiB'
+                    if visible(line + size) <= width:
+                        line += size
+                frame.add(3, line)
+            stats = crucible_pool.get('stats') or {}
+            if stats:
+                line = (f'    KV totals  grow {tok(stats.get("segment_expands"))}'
+                        f' · shrink {tok(stats.get("segment_shrinks"))}'
+                        f' · pages evicted  cold {tok(stats.get("cold_evictions"))}'
+                        f' · pressure {tok(stats.get("pressure_shrink_evicted_pages"))}'
+                        f' · idle {tok(stats.get("idle_shrink_evicted_pages"))}')
+                extra = f' · preempt {tok(stats.get("preemptions"))}'
+                frame.add(3, line + (extra if visible(line + extra) <= width else ''))
+        elif kv_warning and telemetry and telemetry.get('pool_rows'):
+            for field in ('Shared KV pool', 'Sessions', 'KV totals')[:telemetry['pool_rows']]:
+                frame.add(3, f'    {GREY}{field}  —{RESET}')
+        elif pool is not None:
             # With a unified KV cache every slot reports the whole pool as its n_ctx; the slots share it.
             held = [s.get('occupancy') for s in slots or []]
             if held and all(h is not None for h in held):
@@ -4131,10 +4413,13 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
             limit = next(iter(sizes)) if pool is None and len(sizes) == 1 else None
             head = (f'context / {tok(limit)}' if limit else 'context tokens' if pool is not None else 'context')
             fill = 11 if width >= 100 and pool is None else 0
-            frame.add(4, f'    {GREY}{"slot":<5} {"phase":<9}{head:<{fill + 16}}{"prefix":>9}{"fresh":>9}'
-                         f'{"req":>9}{RESET}')
+            identity_width = 9 if request_mode else 5
+            heading = 'request' if request_mode else 'pool' if telemetry is not None else 'slot'
+            columns = ('prompt', 'done', 'output') if request_mode else ('prefix', 'fresh', 'req')
+            frame.add(4, f'    {GREY}{heading:<{identity_width}} {"phase":<9}{head:<{fill + 16}}'
+                         + ''.join(f'{name:>9}' for name in columns) + RESET)
             for slot in slots:
-                slot_row(slot, pool, fill)
+                slot_row(slot, pool, fill, request_mode)
         if strata:
             # Always present for a Strata server, so nothing moves when a request runs outside its slots.
             frame.add(4, '    ' + outside_slots_text(outside))
@@ -4160,14 +4445,14 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         for index, row in enumerate(recent):
             priority = 4.2+index/10
             word = result_word(row)
-            ended = clock(row['end'] + snap['wall_offset']) if row.get('end') is not None else '—'
+            ended = completion_clock(row, snap['wall_offset'])
             title = f'    {word + " " if word else ""}{ended}   req {task_text(row["task"])}   dur {row_timing(row)}'
             if row.get('kind') == 'image':
                 frame.add(priority, f'{title}   {image_details(row)}', f'recent:{label}')
                 continue
-            share = percent(row.get('cached'), row.get('input'))
+            share = reuse_percent(row.get('cached'), row.get('input')) or '—'
             kind = row_prefill_kind(row)
-            counts = (f'prompt {tok(row.get("input"))}   reuse {"—" if share is None else f"{share:.1f}%"}'
+            counts = (f'prompt {tok(row.get("input"))}   reuse {share}'
                       f' {PREFILL_KIND_STYLE[kind]}{kind}{RESET}')
             fresh, output = tok(row.get('new')), tok(row.get('output'))
             if row.get('source') == 'slots' and row.get('input') is None:
@@ -4186,7 +4471,7 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
             rates_text = (f'fresh {fresh}   prefill {history_rate("prefill")}   output {output}'
                           f'   decode {history_rate("decode")}')
             if row.get('engine_first_token_s') is not None:
-                rates_text += f'   TTFT {duration(row["engine_first_token_s"])}'
+                rates_text += f'   TTFT {first_token_text(row["engine_first_token_s"])}'
             if row.get('repeat_coverage') is not None:
                 rates_text += f'   repeat {row["repeat_coverage"]:.1%}'
             if visible(f'{title}   {counts}   {rates_text}') <= width:
@@ -4195,7 +4480,7 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
                 frame.add(priority, f'{title}   {counts}', f'recent:{label}')
                 frame.add(priority, '        '+rates_text, f'recent:{label}')
 
-    def slot_row(slot, pool, fill):
+    def slot_row(slot, pool, fill, request_mode=False):
         """One row per slot in fixed columns; the table header above names them. An idle slot keeps its row."""
         observed = slot.get('observed', slot.get('running'))
         phase = slot.get('activity') or slot.get('phase') or 'unknown'
@@ -4208,15 +4493,24 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         percent_text = (f'{GREY if share == 0 else colour}{100*share:.1f}%{RESET}' if share is not None
                         else ('' if pool is not None else '—'))
         task = task_text(slot.get('task')) if observed and slot.get('task') is not None else '—'
-        line = (f'    {"#" + str(slot["id"]):<5} {phase:<9}{context}{tok(used):>9}'
-                f'{" " * max(0, 7 - visible(percent_text))}{percent_text}{tok(slot.get("cached")):>9}'
-                f'{tok(slot.get("processed")):>9}{task:>9}')
+        identity = slot.get('request_label')
+        if identity is None:
+            identity = f"#{slot['id']}" if slot.get('id') is not None else '—'
+        identity_width = 9 if request_mode else 5
+        values = ((tok(slot.get('input')), tok(slot.get('progress')), tok(slot.get('decoded')))
+                  if request_mode else (tok(slot.get('cached')), tok(slot.get('processed')), task))
+        amount = ('~' if slot.get('context_estimate') else '') + tok(used)
+        line = (f'    {identity:<{identity_width}} {phase:<9}{context}{amount:>9}'
+                f'{" " * max(0, 7 - visible(percent_text))}{percent_text}'
+                + ''.join(f'{value:>9}' for value in values))
         age_progress = slot.get('unchanged')
-        if observed and age_progress is not None and age_progress >= 3:     # before that the phase says enough
+        # Prefill advances in batches (a batch can take seconds at ~450 tok/s), so a quiet
+        # interval there is normal batching, not a stall; only flag decode/assigned quiet.
+        if observed and age_progress is not None and age_progress >= 3 and phase != 'prefill':
             line += f'   no observed token progress {duration(age_progress)}'
         frame.add(4, line)
 
-    title = f'{BOLD}InferDeck{RESET} {GREY}{VERSION}{RESET}  Infrastructure'
+    title = f'{BOLD}InferDeck{RESET} {GREY}{VERSION}{RESET}'
     right = (f'{YELLOW}PAUSED{RESET}   ' if ui.get('paused') else '') + clock(snap['now'] + snap['wall_offset'])
     frame.add(0, title + ' ' * max(3, width - visible(title) - visible(right)) + right)   # the clock closes the row
     for host in snap['hosts']:
@@ -4245,6 +4539,7 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         if host['platform']:
             host_grid(frame, host, trend, width, snap['wall_offset'])
         process_rows = host.get('process_rows')
+        unmatched = False
         for index, process in enumerate(process_rows or []):
             more = host.get('process_more') if index == len(process_rows)-1 else 0
             more_text = f'   {GREY}+{more} more{RESET}' if more else ''
@@ -4261,7 +4556,16 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
                 # The host sends no process list right now: the row keeps its place, greyed, and says it is old.
                 frame.add(3, f'{label}{GREY}{process["pid"]:>{GRID_NOW}}  {file or name}  stale{RESET}{more_text}')
                 continue
+            # An engine may own the GPU long before it owns a listening socket.
+            if process.get('ports') == [] and (file or name in ('crucible', 'gufo', '.gufo-wrapped',
+                                                              'llama-server', 'ninfer-serve', 'ollama')):
+                unmatched = True
+                what = f'{GREY}GPU · no endpoint match{RESET}  {what}'
             frame.add(3, f'{label}{process["pid"]:>{GRID_NOW}}  {what}{more_text}')
+        for port, pid, name in host.get('unknown') or []:
+            safe = ''.join(c for c in name if c.isprintable())[:48]
+            address = f' :{port}' if port else ''
+            frame.add(3, f'  {safe}{address}  PID {pid}  {YELLOW}unverified · no telemetry{RESET}')
         if host.get('discovery_available') is False:
             frame.add(3, f'  {YELLOW}Listener discovery unavailable{RESET}')
         if hybrid.get('passive'):
@@ -4270,25 +4574,28 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
         # Profiles at rest, a group without a chosen profile and test servers that ended are not shown.
         listed = [ep for ep in host['endpoints'] if ep.get('no_profile') or not (ep.get('standby') or
                    (ep.get('discovered') and ep.get('gone')))]
-        if not listed:
+        # Only configured services have a persistent offline status. Retired discoveries belong in Past.
+        if not listed and not unmatched and not host.get('unknown'):
             frame.add(3, '  No inference endpoint observed')
             if host.get('candidates'):
                 # These addresses are asked directly; a server on any other port is found by its process.
                 found = (f'   {GREY}other ports: found by their process{RESET}'
                          if host.get('discover') and width >= 100 else '')
                 frame.add(6, '    ' + ', '.join(host['candidates']) + found)
-        for ep in listed:
+
+        def add_endpoint(ep):
             if ep.get('no_profile'):
                 # No profile runs and a start failed: the one case in which the group's state is worth a line.
                 frame.add(2, f'  {BOLD}{ep["group"].capitalize()}{RESET}  {RED}no profile running{RESET}   '
                              + ', '.join(ep.get('alternatives') or ()))
-                continue
+                return
             engine = ep.get('engine') or ep['adapter']
             engine = ENGINE_NAMES.get(engine, engine)
             # The title names engine and port; an embedding server says so instead. The configured name stays the
             # block's key. A switch between profiles shows as `switching to …`.
             address = ep.get('address') or f':{ep.get("port")}'
-            shown = BOLD + (f'Embeddings   {engine}' if ep.get('embedding') else
+            shown = BOLD + (f'{ep["name"]} CPU   {engine} {address}' if ep.get('cpu_helper') else
+                            f'Embeddings   {engine}' if ep.get('embedding') else
                             f'{engine} {address}' if ep.get('port') else engine) + RESET
             # The names a server answers to are left out where a process row shows the model file it loaded.
             loaded = any(p and ep.get('port') in (p.get('ports') or []) and p.get('model_arg')
@@ -4298,18 +4605,27 @@ def _infrastructure_lines(snap, width, height, ui, history_rows):
                      ep['slots'], ep['rates'], ep['history'], ep['kv_pool'], ep['age'], ep.get('model_file'),
                      ep.get('image', False), ep.get('strata', False), ep.get('outside'), ep.get('embedding', False),
                      ep.get('alternatives') or (), ep.get('switching'), ep.get('client'),
-                     ep.get('boundaries') or (), shown, ep.get('ram_reports'))
+                     ep.get('boundaries') or (), shown, ep.get('ram_reports'), ep.get('queued'),
+                     ep.get('request_mode', False), ep.get('crucible_kv_pool'), ep.get('kv_warning'), ep.get('cpu_helper'), ep.get('detail'),
+                     ep if ep.get('aggregate') else None)
+
+        for ep in listed:
+            if not ep.get('embedding'):
+                add_endpoint(ep)
         # Keep completed work without allocating LEDs or slots for past servers.
         past = list(host.get('retired') or [])
         for ep in host['endpoints']:
             if ep.get('standby') and not ep.get('discovered'):
                 past.extend(dict(r, port=ep['port']) for r in ep['history'] if r.get('end') is not None)
         if past:
-            past = sorted(past, key=lambda r: r['end'], reverse=True)[:history_rows]
+            past = sorted(past, key=lambda r: r['end'], reverse=True)[:min(history_rows, PAST_ROWS)]
             header, rows, _ = recent_table_rows(past, width - 8, snap['wall_offset'])
             frame.add(3.8, f'  {GREY}Past    {header}{RESET}', 'recent:past:title')
             for index, (record, line) in enumerate(zip(past, rows)):
                 frame.add(4.2 + index / 100, f"  {record['port']:>5} {line}", 'recent:past')
+        for ep in listed:
+            if ep.get('embedding'):
+                add_endpoint(ep)
     return frame, len(blocks)
 
 
@@ -4331,6 +4647,10 @@ def client_text(client, stale_after):
     if age is not None and age > stale_after:
         result += f'{GREY}   checked {duration(age)} ago{RESET}'
     return GREY + where + RESET + result
+
+
+def printable_model(value):
+    return ''.join(c for c in str(value) if c.isprintable())
 
 
 def render(snap, width, height, ui=None):
@@ -4355,18 +4675,29 @@ def render(snap, width, height, ui=None):
         keys = 'i infrastructure  ' + keys
     if visible(left) + visible(keys) + 2 > width:
         keys = keys.replace('  ', ' ')
+    if visible(left) + visible(keys) + 2 > width:
+        # Long release identifiers must leave room for navigation and the pause indicator.
+        left = f"{BOLD}InferDeck{RESET} {GREY}{VERSION}{RESET}  {demo}{state}".rstrip()
     frame.add(0, spread(left, keys, width))
 
     servers = snap['servers']
     online = [s for s in servers if s['state'] in ('online', 'loading')]
     offline = [s for s in servers if s['state'] not in ('online', 'loading')]
-    busy_first = sorted(online, key=lambda s: (s['kind'] != 'llama.cpp', not any(sl['running'] for sl in s.get('slots') or [])))
+    busy_first = sorted((s for s in online if not s.get('embedding')),
+                        key=lambda s: (s['kind'] != 'llama.cpp', not any(sl['running'] for sl in s.get('slots') or [])))
     for rank, server in enumerate(busy_first):
         shift = rank*0.5
         if server['kind'] == 'llama.cpp':
             llama_panel(frame, snap, server, width, graph, shift, wall, big=(('plain' if ui.get('plain') else 'led') if width >= 100 and height >= 24 else False))
         else:
             ollama_panel(frame, server, width, shift)
+    for server in online:
+        if server.get('embedding'):
+            busy = slot_count_text(server.get('slots') or None)
+            last = max((r for r in server.get('history') or [] if r.get('end') is not None
+                        and r.get('status') == 'embed'), key=lambda r: r['end'], default=None)
+            frame.add(2, f" {BOLD}Embeddings{RESET}   {server['label']}   {server['state']}{busy}"
+                      f"   {printable_model(server.get('model') or '—')}" + auxiliary_timing(last, offset))
     if not servers:
         frame.add(1, f"{GREY}no server configured (use --llamacpp-url){RESET}")
     elif not online:
@@ -4393,7 +4724,7 @@ def render(snap, width, height, ui=None):
 def llama_panel(frame, snap, server, width, graph, shift, wall, big=False):
     group = f"srv{server['port']}"
     process = (snap['processes'].get(server['port']) or {}) if server.get('local_machine', True) else {}
-    title = f"{server.get('model') or 'model ?'}"
+    title = printable_model(server.get('model') or 'model ?')
     if server.get('quant'):
         title += f"  {server['quant']}"
     engine = server.get('engine') or 'llama.cpp'
@@ -4458,6 +4789,31 @@ def basalt_line(info, width):
     else:
         parts.append('drafts —')
     return fit(" last request  " + "  ·  ".join(parts), width)
+
+
+def speculation_line(info):
+    bits = []
+    accepted, offered = info.get('accepted'), info.get('offered')
+    method = info.get('method') or 'Draft'
+    if offered and accepted is not None:
+        bits.append(f"{method} {info['scope']} {accepted}/{offered} ({accepted/offered:.1%})")
+    elif info.get('acceptance') is not None:
+        bits.append(f"{method} last {info['acceptance']:.1%}")
+    elif info.get('method'):
+        bits.append(f'{method} —')
+    if info.get('tpv') is not None:
+        bits.append(f"{info['tpv']:.2f} tok/verify")
+    if 'cache' in info:
+        cache = info['cache']
+        bits.append(f"cache {tok(cache.get('parked'))}/{tok(cache.get('slots'))} parked")
+        used, total = cache.get('reused_tokens'), cache.get('prompt_tokens')
+        if total and used is not None and 0 <= used <= total:
+            bits.append(f"reuse {reuse_percent(used, total)}")
+        if 'evictions' in cache:
+            bits.append(f"evict {tok(cache['evictions'])}")
+    if 'expert' in info:
+        bits.append(f"last expert hits {info['expert']:.1%}")
+    return ' · '.join(bits)
 
 
 def strata_line(info, width):
@@ -4595,9 +4951,9 @@ def input_line(slot, phase, width):
         if not last:
             return f" last    {GREY}no finished request seen yet{RESET}"
         text = f" last    task {last['task']} {last['status']}: input {BOLD}{tok(last['input'])}{RESET}"
-        share = percent(last['cached'], last['input'])
+        share = reuse_percent(last['cached'], last['input'])
         if share is not None:
-            text += f" = {tok(last['cached'])} cached ({share:.1f}%) + {tok(last['new'])} new"
+            text += f" = {tok(last['cached'])} cached ({share}) + {tok(last['new'])} new"
         kind = row_prefill_kind(last)
         if kind != '?':
             text += f" {GREY}·{RESET} {PREFILL_KIND_STYLE[kind]}{PREFILL_KINDS[kind]}{RESET}"
@@ -4611,16 +4967,16 @@ def input_line(slot, phase, width):
     about = '≈ ' if slot.get('input_approx') else ''        # bounded by logged fractions, not stated
     parts = []
     if total is not None and width < 100 and known and phase == 'prefill':
-        share = percent(cached, total)
+        share = reuse_percent(cached, total, digits=0)
         new_total = slot['new_total']
         fraction = None if not new_total else (processed or 0)/new_total
-        return (f" input   {BOLD}{about}{tok(total)}{RESET}" + (f" ({share:.0f}% cached)" if share is not None else '')
+        return (f" input   {BOLD}{about}{tok(total)}{RESET}" + (f" ({share} cached)" if share is not None else '')
                 + f"  new {bar(fraction, 8, YELLOW)} {tok(processed)}/{tok(new_total)}")
     if total is not None:
-        share = percent(cached, total)
+        share = reuse_percent(cached, total)
         text = f" input   {BOLD}{about}{tok(total)}{RESET} tok = {tok(cached)} cached"
         if share is not None:
-            text += f" ({share:.1f}%)"
+            text += f" ({share})"
         whole = slot['new_total'] is not None and (phase == 'prefill' or processed is None)
         text += f" + {about}{tok(slot['new_total'] if whole else processed)} new"
         if known and phase == 'prefill':
@@ -4672,12 +5028,13 @@ def context_line(snap, server, slot, width):
     fraction = None if used is None or not n_ctx else used/n_ctx
     colour = level(None if fraction is None else 100*fraction, 75, 90)
     bar_width = 30 if width >= 110 else 16
-    text = f" context {bar(fraction, bar_width, colour, marks)} {tok(used)} / {tok(n_ctx)}"
+    estimate = '~' if slot.get('context_estimate') else ''
+    text = f" context {bar(fraction, bar_width, colour, marks)} {estimate}{tok(used)} / {tok(n_ctx)}"
     if fraction is not None:
         text += f" {colour}{100*fraction:.1f}%{RESET}"
     detail = ''
     if used is not None and n_ctx:
-        text += f"  free {tok(n_ctx-used)}"
+        text += f"  free {estimate}{tok(n_ctx-used)}"
         remain = slot['remain']
         if slot['running'] and remain is not None and remain >= 0 and width >= 100:
             worst = used+remain
@@ -4876,9 +5233,8 @@ def history_panel(frame, snap, servers, width, wall):
             if key == 'end':
                 text = clock(wall(value)) if value is not None else '—'
             elif key == 'cached':            # share of the input from the cache, then C / M / W / ?
-                share = percent(value, row.get('input'))
                 kind = row_prefill_kind(row)
-                text = ('—' if share is None else f'{share:.1f}%')+' '
+                text = (reuse_percent(value, row.get('input')) or '—') + ' '
                 cells.append(f"{text:>{size-1}}{PREFILL_KIND_STYLE[kind]}{kind}{RESET}")
                 continue
             elif key in ('prefill_s', 'decode_s'):
@@ -5195,7 +5551,7 @@ def parse_options(argv=None, saved_inventory=False):
                         help='only passive hybrid hosts from the inventory, no local or remote API polling')
     parser.add_argument('--local', action='store_true', help='this computer only, even if infrastructure.json exists')
     parser.add_argument('--llamacpp-url', action='append', type=server_url, help='llama.cpp HTTP base URL (http:// only); repeatable '
-                        '(default: http://127.0.0.1:8080, :8193 and :8194)')
+                        '(default: http://127.0.0.1:8080)')
     parser.add_argument('--ollama-url', action='append', type=server_url, help='Ollama HTTP base URL (http:// only); repeatable (default http://127.0.0.1:11434)')
     parser.add_argument('--no-discover', action='store_true', help='skip listener discovery, keep configured and default URLs')
     parser.add_argument('--no-ollama', action='store_true', help='skip Ollama URLs and discovered Ollama listeners')
@@ -5262,7 +5618,7 @@ def parse_options(argv=None, saved_inventory=False):
                 unique.setdefault((parts.hostname, parts.port or 80, parts.path), url)
             urls[:] = unique.values()
     options.default_llamacpp, options.default_ollama = not options.llamacpp_url, not options.ollama_url
-    options.llamacpp_url = options.llamacpp_url or ['http://127.0.0.1:8080', 'http://127.0.0.1:8193', 'http://127.0.0.1:8194']
+    options.llamacpp_url = options.llamacpp_url or ['http://127.0.0.1:8080']
     options.ollama_url = [] if options.no_ollama else (options.ollama_url or ['http://127.0.0.1:11434'])
     if options.hybrid_only:
         options.inventory['hosts'] = [h for h in options.inventory['hosts'] if h.get('hybrid')]

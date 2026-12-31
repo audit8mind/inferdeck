@@ -35,6 +35,81 @@ what a 64 GB Strix Halo computer with Gufo measured: four requests at once about
 table, one request alone about 100 tok/s, the first token after 2.0 s for 5.9K new tokens and after 0.3 s for
 a follow-up that reuses its prefix.
 
+## AMD Strix Halo over SSH
+
+On AMD Strix Halo, the CPU and GPU share memory. This guide shows how to monitor both
+from another computer. The same SSH setup works on other Linux hosts, including machines
+without an APU. The driver and firmware determine which extra readings are available.
+
+### Connect from your workstation
+
+Keep InferDeck and `infrastructure.json` on the computer where you watch the screen.
+You need Python 3.12 or later and the OpenSSH client there. The remote host needs an SSH
+account that can run `python3` and read the relevant Linux counters. InferDeck sends the
+probe over standard input. It runs in memory as that user for the session, without root,
+third-party Python packages or a permanent service.
+
+1. Replace `gpubox` with your SSH alias. After verifying the host key and setting up key
+   or agent authentication, check that this command prints the remote Python version
+   without prompting.
+
+   ```sh
+   ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes gpubox python3 --version
+   ```
+
+   The basic probe requires Python 3.7 or later. Use Python 3.9 or later for
+   [automatic detection of the bundled Linux Gufo server](reference.md#requirements-and-limits).
+
+2. Save this example as `infrastructure.json` beside `inferdeck.py`, or add the host
+   to your existing `hosts` list. Use the same SSH alias as above.
+
+   ```json
+   {
+     "hosts": [
+       { "name": "APU", "ssh": "gpubox", "unified_memory": true }
+     ]
+   }
+   ```
+
+   On Strix Halo, `unified_memory` puts GTT first in the memory row and labels power as
+   `SoC`. Omit this setting for a discrete GPU. It does not enable extra sensors.
+
+3. Run `python inferdeck.py` on Windows or `python3 inferdeck.py` on Linux.
+   Look for `SSH connected` beside `APU`. A separate engine row confirms discovery.
+   If only the host appears, check the listener requirements below or
+   [configure the endpoint explicitly](#two-hosts-in-four-steps).
+
+The probe polls supported APIs over the remote host's own loopback interface. The
+inference port can stay private. InferDeck sends no model requests. If even a status
+check could wake the model, see [passive monitoring for compatible gateways](#hybrid-operation-optional).
+
+### What each reading needs
+
+| Reading | What the SSH user needs on the Linux host |
+| --- | --- |
+| CPU and RAM | Read access to `/proc/stat` and `/proc/meminfo`. |
+| Automatic engine discovery | `ss` from iproute2, a [supported listener](engines.md#where-each-engine-is-found) reachable over loopback and visibility of its owning process. |
+| Slot activity and rates | The [API readings the engine exposes](engines.md#what-each-endpoint-reports). Protected APIs may need [credentials on the host](#credentials-for-discovery). |
+| Request history | Optional engine logs, system journals or Gufo container logs can supply timings and short requests missed between polls. |
+| GPU load, temperature and memory | The corresponding AMDGPU files under `/sys`. GPU process rows also need readable DRM client data in `/proc`. |
+| [Storage and I/O stalls](#storage-on-linux-hosts) | `/proc/diskstats` for disk activity, Linux pressure stall information (PSI) for host stalls and the identified engine's cgroup `io.pressure` for engine stalls. |
+
+For discovered llama.cpp or Crucible servers, add `"discover_engine_logs": true` to the
+host entry in your local inventory to follow supported logs. Standalone Gufo can use
+slot polling alone. Use `--no-server-log` to skip log collection.
+
+### DRAM bandwidth and limits on AMD APUs
+
+The Radeon 8060S on Strix Halo is a tested example. InferDeck needs a readable AMDGPU
+`gpu_metrics` table in **format 3.0** for `DRAM` and `limit`. Other APUs can expose a
+different format. Host and engine monitoring still work without these two rows.
+
+`DRAM` measures reads across the whole chip, including the CPU. The firmware value wraps
+every 65.536 GB/s. To count wraps, the probe needs one continuous second at or below 2% GPU
+activity as a reference. A new session or a sampling gap over 250 ms can leave `DRAM` at
+`—` until the next quiet interval. Inference can keep running. The `limit` counters work
+independently. See [Memory traffic and limit](#memory-traffic-and-limit) for the details.
+
 ## Two hosts in four steps
 
 1. Clone the repository and start InferDeck: `python inferdeck.py`. Without an `infrastructure.json`
@@ -65,16 +140,125 @@ port, the remote probe follows that container's request journal (`podman logs -f
 Gufo's own per-request record (`src journal`, cancellations as `cancel`). These rows are Gufo's measurements; the
 live slot LEDs and every rate marked `~` remain estimates from polling.
 
+The `crucible` adapter samples health, metrics and the optional KV pool. It can follow the
+PID's journal or a regular file verified against that process's redirected stderr.
+The probe exports selected counters, request IDs and stages. A refusal on a protected
+engine API stops log collection. A missing optional pool leaves health usable.
+
+- `busy` counts occupied requests. A pool row may lead health by one poll. Anonymous rows
+  preserve capacity without assigning slot IDs. `decoders` uses the freshest consistent
+  engine-wide `active_decoders` observation once. `D/pass` is a completed turn's reported
+  mean. These readings cannot establish simultaneous GPU execution or exclude contention.
+- `prompt` is the reserved length. `done` includes restored rows. `output` counts generated
+  tokens so far. Only decode shows a logical prompt-plus-output context estimate. The
+  pool bar shows active token capacity. Cached and free tokens have separate counts.
+- Allocated and maximum segment bytes are shown in GiB when space permits. Growth,
+  shrink, cold evictions, pressure and idle eviction pages and preemptions are cumulative
+  engine counters. Treat each counter independently across restarts and resets.
+- Live decode and decoder count expire after four seconds. The last measured prefill
+  chunk can remain for 30 seconds while the pool confirms prefill. A stale host sample
+  invalidates live readings after 15 seconds. A completion invalidates the previous
+  decoder observation immediately when the monitor receives the event.
+- `current` marks a reading up to one second old. Older eligible readings say `sample`
+  with their age in seconds. The probe compares `timestamp_s`
+  with the monitored machine's own clock. InferDeck adds time since receipt. Network
+  transit time is unknown. This is a sampled observation, not an atomic server view.
+- `KV stale` suppresses pool readings older than four seconds, implausibly future-dated
+  snapshots and cached rows contradicted by a newer health count or a completion.
+  `KV unavailable` includes reads with no usable age. Denied access, unsupported
+  endpoints and unknown schemas have distinct warnings. A fresh measurement restores
+  the values. No additional probes are made to fill a gap.
+
+Discovery can recover recent Crucible turn records from the current boot and PID
+(up to 128 journal lines and 15 seconds since the previous scan). If a loading GPU process
+was observed with a regular stderr file, the probe remembers its identity and offset.
+After access checks it can recover complete turns appended since that observation
+(up to 1 MiB). Recovered file turns without an original clock show `—` for the end time.
+The file follower timestamps new unclocked events at receipt. Earlier requests, writes
+during a disconnect and gaps after log rotation may be absent. A GPU process with
+no matching listener can appear while the preceding endpoint is still offline.
+The separate `Past` table shows up to three of the latest completions across previous endpoints and standby profiles.
+
+See [engine measurements](engines.md) for the rate definitions and fallback rules.
+
 Gufo completions are delivered as soon as the journal follower reads them. Replaying the same
 container, request ID and completion timestamp adds no row. The follower has a bounded drain on
-shutdown. A request that finishes before attachment or never reaches the follower can still be missed.
+shutdown. A newly discovered Gufo container can include records since the previous scan
+(up to 15 seconds). Standalone Gufo uses the HTTP slot measurements when there is no
+container journal. Its slot history can miss a short request between polls.
 The slot task ID and the HTTP request ID in the table are separate counters.
 If `podman` cannot start or `--no-server-log` is set, the API readings continue without journal data.
 
+### Following experimental profiles
+
+Leave discovery on to follow services started after the screen opens. A new port gets a collector
+only for a recognized listener. Other process names suggesting inference are displayed as
+`unverified · no telemetry` without probing them. This is a bounded name heuristic. A generic Python
+process without an identifiable worker can be invisible. Hybrid hosts keep their passive policy.
+
+`idle` requires a slot reading. `offline` indicates a listener has gone. A listening process may have
+no compatible API. Missing or denied metrics leave rates unknown. A failed scan preserves the last
+inventory. A stale sample cannot supply current throughput. Set `"follow_listeners": true` on an SSH host
+to give active services display priority over confirmed offline endpoints.
+
+For Strata JSON statistics, `total` refers to counters since the engine started. `last` is the
+request-level fallback. The optional `draft` column shows accepted proposals as a fraction of
+offered proposals per completed request, or the provider's reported percentage. Missing counts
+and an empty denominator display as a dash. A known native method flag such as `--dmtp5` takes
+precedence over the outer controller's draft setting. The conversation cache line shows parked
+entries, capacity, the cumulative fraction of reused prompt tokens and evictions. Expert hits
+refer to the latest request when reported. Prefix reuse in the table remains per request.
+Only an exact match shows `100.0%`. For example, reusing 79,984 of 80,000 tokens shows `99.98%`.
+A partial match that rounds to 100% even with two decimals reads `>99.9%`.
+
+#### Credentials for discovery
+
+Discovery defaults to unauthenticated reads. To authorize a discovered worker, add a
+`discovery_keys` object to the SSH host or to the root for local discovery.
+Use `--infrastructure FILE` with a root-level rule and an empty `hosts` list for a local-only inventory.
+The following example configures a remote host.
+
+```json
+{
+  "hosts": [
+    {
+      "name": "BOX",
+      "ssh": "box",
+      "discovery_keys": {
+        "19100": {
+          "executable": "/opt/engine/python/bin/python3.12",
+          "key_file": "~/.config/engine/monitor.key"
+        }
+      }
+    }
+  ]
+}
+```
+
+Use an absolute, resolved path to the listening executable, often the controller's Python interpreter.
+Use an absolute path or a path under the monitoring user's home directory (`~/`) for the key file.
+Select a dedicated interpreter and a read-only token where available. The key file stays on the
+monitored machine. The collector checks the configured port, executable and connected socket owner
+before sending the bearer header. Windows credentialed discovery uses IPv4 loopback. The Linux probe
+requires same-user procfs visibility and `ss`. If the port or executable changes, update the rule and
+reopen InferDeck. Configured endpoints keep their existing explicit `key_file` setting.
+Never put the token itself in the inventory. A shared interpreter path identifies the runtime only.
+Use a separate runtime for a protected service. Explicit URLs take precedence over discovery.
+Automatic discovery requires one owner per port. Python controllers and authenticated
+discovery also require one distinct port per listener process.
+IPv4 and IPv6 on the same port count once for the same owner. A Python controller needs
+one recognized worker. The recognized worker names are `strata`, `strata-poly`, `strata-nemochonk`,
+`polystrata` and `basalt`, with optional `.exe` on Windows. For custom builds or a process
+with several ports, configure the intended endpoint explicitly. Check model IDs and host labels
+before sharing a capture. A service can return an absolute path as its model ID.
+
+### Listener ownership
+
 On a registered Linux host the sampler uses `ss -Hltnp` to find loopback-accessible
-listeners owned by visible `llama-server`, `gufo` (Nix: `.gufo-wrapped`), `ollama` and
-`ninfer-serve` processes. The last two use the model-listing adapter. Newly discovered listeners are polled
-without credentials. Configured ports keep their own adapter and key. On a successful scan a vanished
+listeners owned by visible `llama-server`, `gufo` (Nix: `.gufo-wrapped`), `ollama`,
+`ninfer-serve`, `crucible` and Strata-family processes. A Python listener with a Strata or Basalt
+engine child is eligible on both Linux and Windows. The child can change while the port stays up.
+The monitor checks the listener list every few seconds. Configured ports keep their own adapter and key. On a successful scan a vanished
 listener gives up its live rows. Its completed requests remain in `Past`, identified by port.
 The host keeps the last ten retired rows in memory. A new owner starts a fresh slot history.
 A returning listener needs a fresh sample even if its PID is unchanged. A failed slot read
@@ -86,10 +270,10 @@ modules are present. The Windows detail view keeps its existing native collector
 
 The local computer needs an OpenSSH client (`ssh` on the PATH; on Windows the built-in one). InferDeck
 runs it with `BatchMode=yes` and `StrictHostKeyChecking=yes`, so the host must accept a key or agent
-without a prompt and its host key must already be known. The remote Linux host needs `python3` (3.7 or
-later) and read access to its kernel counters and the configured key file; see
-[Requirements and limits](reference.md#requirements-and-limits) for the optional tools. A single SSH channel per host carries the sampler on stdin. The
-sampler runs in memory, reads each endpoint over remote loopback and returns counters.
+without a prompt and its host key must already be known. The SSH user needs read access to
+the relevant kernel counters and any configured API key file. See [Requirements and limits](reference.md#requirements-and-limits)
+for remote Python versions and optional tools. A single SSH channel per host carries the sampler on stdin.
+The sampler runs in memory, reads each endpoint over remote loopback and returns counters.
 The bearer token stays on the host. Hardware samples run every three seconds. The probe polls ordinary endpoints
 every second while busy and every three seconds while idle. Disconnects retry after five seconds.
 
@@ -417,6 +601,15 @@ shows neither row.
 - **Fan speed: deferred.** The reference host exposes none to an unprivileged reader (no hwmon device with a fan
   input, no ACPI fan device).
 
+### Linux engine identity
+
+The Gufo x86-64 bundle can appear under the name of its dynamic loader. Discovery checks the
+executable mapping against the packaged Gufo file, including the device and inode. If that
+evidence is unavailable, the loader alone does not identify an engine. A GPU process with a
+recognised model argument or engine name and no associated endpoint shows “GPU · no endpoint match”.
+The same rule applies after a restart. Completed rows from retired discoveries remain in Past
+for the current session. Explicitly configured endpoints can still show offline.
+
 ### Storage on Linux hosts
 
 The probe reads a Linux host's disks once per second. Three graph rows of the grid show them, right under
@@ -431,8 +624,10 @@ The probe reads a Linux host's disks once per second. Three graph rows of the gr
   - The read and write graphs share one scale: the window's peak of both, at least 10 MiB/s.
 - **I/O stall.** `Gufo I/O` and `Host I/O` are PSI `full` shares: the time in which all non-idle tasks of the
   group waited for I/O. The graph's scale is the window's peak, at least 10 %.
-  - With a readable cgroup for the process behind the first endpoint, the graph shows that process's share (named
-    after its engine, `Gufo I/O`, or `Engine I/O` where the name does not fit the column) and the whole machine's
+  - The first configured primary with an identified engine takes precedence. With automatic discovery,
+    the probe requires one identifiable engine owner and excludes embedding-only llama-server processes.
+    The passive gateway view uses its primary. When the owner changes, the stall graph starts afresh.
+    With a readable cgroup, the graph shows its share (named after the engine, `Gufo I/O`, or `Engine I/O` where the name does not fit the column) and the whole machine's
     beside it (`Host I/O`). Without such a cgroup the row is `Host I/O`.
   - A high queue alone is no proof that inference was blocked; the stall share says whether the engine waited.
 - **Temperature.** The NVMe Composite sensor is read only every ten seconds, because reading it sends the drive a
@@ -445,8 +640,9 @@ On the reference host the one-second sample (CPU, GPU load and storage) cost 0.4
 (600 samples, 2026-12-14). Nothing is recorded: the values exist only while InferDeck runs.
 
 A host's `led_ports` (a list of port numbers, optional) chooses which endpoints get the large slot LEDs and in which
-order, for example `"led_ports": [18196, 18194]`. Without it every endpoint's slots get LEDs. The slot tables below
-the LEDs always list every endpoint.
+order, for example `"led_ports": [18196, 18194]`. Embedding services and CPU helpers always use one status line,
+even if their ports are listed. Their slots do not occupy the LED grid. Without a port list,
+all other eligible slots get LEDs. The port list does not filter the status lines below.
 
 Configured llama.cpp endpoints can opt into `engine_log`. A host can opt its
 discovered llama.cpp listeners into the same reader with `discover_engine_logs`.
@@ -462,7 +658,7 @@ Press `i` to return to the local detail screen, or `q` to close the monitor.
 
 ## History and Strata endpoints
 
-- Each endpoint lists its last ten finished requests. A window too short for everything first shrinks every history, row by row, down to three; only then are LED displays dropped (wrapped LED rows first).
+- Each active inference endpoint lists its last ten finished requests. A short window first shrinks histories together to three rows. Two rows per table can preserve the last complete LED group in a tight multi-host view. Smaller windows drop whole LED groups. A shared alias prefix can appear as `…` so the distinguishing suffix stays visible.
   Rows do not expire. A discovered local server that stops keeps its block, marked "stopped HH:MM", with the
   requests it finished, until a new server on the same port takes them over; the last three stopped servers are kept.
 - A Strata server (its /metrics is JSON) fills the history from its own request list: exact prompt, reused and output
@@ -474,7 +670,7 @@ Press `i` to return to the local detail screen, or `q` to close the monitor.
 
 ## Discovered servers in the overview
 
-- A server with `--embedding` gets one fixed line, e.g. `Embeddings   llama.cpp   ready   0/2 busy   qwen3-embedding`,
+- A server with `--embedding` gets one line at the end of its host block, after `Past` when present, e.g. `Embeddings   llama.cpp   ready   0/2 busy   qwen3-embedding`,
   and once a request has run, its last one (time, duration, tokens). The line stays one line while requests run.
 - A stopped server or one without `/slots` is its status line alone.
 - Running test servers found by discovery get LEDs after the configured `led_ports` (not embedding or image

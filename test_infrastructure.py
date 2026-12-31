@@ -29,6 +29,420 @@ def led_fields(lines):
     return sum(len(re.findall(r'(?<!\d )#\d', line)) for line in lines if '▀' in line)
 
 
+class DiscoveryBoundaries(unittest.TestCase):
+    listing = 'LISTEN 0 80 127.0.0.1:9001 0.0.0.0:* users:(("python3",pid=10,fd=3))'
+    table = {10: (1, 'python.exe'), 20: (10, 'strata.exe')}
+
+    def test_only_one_worker_and_one_port_per_listener(self):
+        other = self.listing.replace(':9001', ':9002')
+        dual = self.listing.replace('127.0.0.1', '[::1]')
+        child = lambda pid: (20, 'strata')
+        with patch.object(host_probe, 'engine_hint', return_value=None):
+            for configured in (set(), {9002}):
+                self.assertFalse(host_probe.inference_listeners(self.listing + '\n' + other, configured, child))
+            self.assertEqual(len(host_probe.inference_listeners(self.listing + '\n' + dual, set(), child)), 1)
+            conflict = dual.replace('pid=10', 'pid=11')
+            self.assertFalse(host_probe.inference_listeners(self.listing + '\n' + conflict, set(), child))
+        monitor = deck.Monitor(deck.parse_options(['--no-gpu', '--no-ollama']))
+        engines = deck.strata_engines({10}, self.table)
+        self.assertEqual(engines, {10: (20, 'strata.exe')})
+        self.assertFalse(monitor.discover(0, {9001: 10, 9002: 10}, {10: 'python.exe'}, engines))
+        self.assertFalse(deck.strata_engines({10}, {**self.table, 21: (10, 'basalt.exe')}))
+        with patch.object(Path, 'glob', return_value=[Path('children')]), \
+                patch.object(Path, 'read_text', return_value='20 21'), \
+                patch.object(os, 'readlink', side_effect=['/opt/strata', '/opt/basalt']):
+            self.assertIsNone(host_probe.controller_child(10))
+
+    def test_helpers_are_not_servers(self):
+        for name in ('strata-backup', 'strata-vision', 'strata-next'):
+            self.assertFalse(host_probe.inference_listeners(self.listing.replace('python3', name), set()))
+            self.assertFalse(deck.SERVER_IMAGES.fullmatch(name + '.exe'))
+            self.assertFalse(deck.strata_engines({10}, {10: (1, 'python.exe'), 20: (10, name + '.exe')}))
+
+    def test_named_server_with_multiple_ports_cannot_claim_a_discovery_key(self):
+        direct = self.listing.replace('python3', 'llama-server')
+        listing = direct + '\n' + direct.replace(':9001', ':9002')
+        self.assertEqual(len(host_probe.inference_listeners(listing, set())), 2)
+        self.assertFalse(host_probe.inference_listeners(listing, {9002}, protected={'9001'}))
+        monitor = deck.Monitor(deck.parse_options(['--no-gpu', '--no-ollama']))
+        monitor.inventory = {'discovery_keys': {'9001': {}}}
+        src, = monitor.discover(0, {9001: 10, 9002: 10}, {10: 'llama-server.exe'})
+        self.assertEqual(src.port, 9002)
+        self.assertIsNone(src.client.auth)
+
+    def test_linux_rechecks_controller_before_reading_key(self):
+        cfg = dict(listener_pid=10, listener_process='python3', port=9001, address='127.0.0.1',
+                   worker=20, worker_image='strata', key_file='/unused', executable='/opt/python', adapter='llama.cpp')
+        with patch.object(host_probe, 'listening', return_value=self.listing) as scan, \
+                patch.object(host_probe, 'controller_child', return_value=(20, 'strata')) as child, \
+                patch.object(Path, 'open') as key:
+            self.assertTrue(host_probe.current_listener(cfg))
+            for child.return_value in (None, (21, 'strata'), (20, 'basalt')):
+                self.assertEqual(host_probe.poll_endpoint(cfg, self.fail), {'key_error': True})
+            child.return_value = (20, 'strata')
+            scan.return_value += '\n' + self.listing.replace(':9001', ':9002')
+            self.assertEqual(host_probe.poll_endpoint(cfg, self.fail), {'key_error': True})
+            scan.side_effect = subprocess.TimeoutExpired('ss', 2)
+            self.assertEqual(host_probe.poll_endpoint(cfg, self.fail), {'key_error': True})
+            key.assert_not_called()
+
+    def test_linux_auth_reaches_only_the_pinned_listener(self):
+        cfg = dict(listener_pid=10, listener_process='python3', port=9001, address='127.0.0.1',
+                   worker=20, worker_image='strata', key_file='/unused', executable='/opt/python', adapter='llama.cpp')
+        with patch.object(host_probe, 'listening', return_value=self.listing) as scan, \
+                patch.object(host_probe, 'controller_child', return_value=(20, 'strata')), \
+                patch.object(Path, 'resolve', return_value=Path('/opt/python')), \
+                patch.object(Path, 'stat', return_value=unittest.mock.Mock(st_uid=1)), \
+                patch.object(os, 'getuid', return_value=1, create=True), \
+                patch.object(Path, 'open', unittest.mock.mock_open(read_data='fixture')) as key:
+            get = unittest.mock.Mock(return_value=(None, None))
+            host_probe.poll_endpoint(cfg, get)
+            get.assert_called_once_with(9001, '/v1/models', {'Authorization': 'Bearer fixture'}, '127.0.0.1', 10)
+            key.reset_mock()
+            scan.return_value = self.listing.replace('python3', 'other')
+            self.assertEqual(host_probe.poll_endpoint(cfg, self.fail), {'key_error': True})
+            key.assert_not_called()
+
+    def test_windows_authenticated_source_follows_only_the_original_worker(self):
+        system = unittest.mock.Mock()
+        system.image_name.return_value = '/opt/python.exe'
+        system.listening_pids.return_value = {9001: 10}
+        system.process_table.return_value = self.table
+        sock = unittest.mock.Mock()
+        sock.getpeername.return_value = ('127.0.0.1', 9001)
+        sock.getsockname.return_value = ('127.0.0.1', 55001)
+        monitor = deck.Monitor(deck.parse_options(['--no-gpu', '--no-ollama']))
+        monitor.windows = system
+        monitor.inventory = {'discovery_keys': {'9001': dict(executable='/opt/python.exe', key_file='/unused')}}
+        discover = lambda now: monitor.discover(now, {9001: 10}, {10: 'python.exe'},
+                                                deck.strata_engines({10}, system.process_table()))
+        source, = discover(1)
+        with patch('builtins.open', unittest.mock.mock_open(read_data='fixture')) as key:
+            self.assertTrue(source.client.auth(sock))
+            key.reset_mock()
+            system.listening_pids.return_value = {9001: 10, 9002: 10}
+            self.assertIsNone(source.client.auth(sock))
+            system.listening_pids.return_value = {9001: 10}
+            system.process_table.return_value = {10: (1, 'python.exe'), 21: (10, 'strata.exe')}
+            self.assertIsNone(source.client.auth(sock))
+            key.assert_not_called()
+            replacement, = discover(2)
+            self.assertTrue(source.retired)
+            self.assertTrue(replacement.client.auth(sock))
+
+    def test_implicit_local_name_falls_back_without_relaxing_inventory(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(deck, 'LINUX', True):
+            path = Path(temp, 'test.json')
+            for invalid in ('münchen', 'a' * 64, ''):
+                with patch.object(deck.socket, 'gethostname', return_value=invalid):
+                    options = deck.parse_options(['--local', '--once'], saved_inventory=True)
+                    self.assertEqual(options.inventory['local'], 'local')
+                    path.write_text(json.dumps({'hosts': [{'name': 'Local', 'ssh': 'box'}]}))
+                    self.assertEqual(infra.inventory(path)['local'], 'local-1')
+                    path.write_text(json.dumps({'local': invalid}))
+                    with self.assertRaises(ValueError):
+                        infra.inventory(path)
+
+
+class LinuxHandoverTests(unittest.TestCase):
+    loader = 'LISTEN 0 128 127.0.0.1:45020 0.0.0.0:* users:(("ld-linux-x86-64",pid=42,fd=3))'
+    web = 'LISTEN 0 128 127.0.0.1:45000 0.0.0.0:* users:(("python3",pid=10,fd=7))'
+    helper = 'LISTEN 0 128 127.0.0.1:45010 0.0.0.0:* users:(("llama-server",pid=20,fd=9))'
+
+    def test_package_requires_the_bundled_loader_and_mapped_executable(self):
+        from io import StringIO
+        from pathlib import PurePosixPath
+        from types import SimpleNamespace
+
+        class Proc(PurePosixPath):
+            def readlink(self):
+                return Proc('/bundle/runtime/libc/lib/ld-linux-x86-64.so.2')
+
+            def stat(self):
+                return SimpleNamespace(st_dev=1, st_ino=123)
+
+            def open(self, **kwargs):
+                if row is None:
+                    raise PermissionError
+                return StringIO(row)
+
+        valid = '0000-1000 r-xp 000000 fe:01 123 /bundle/bin/libexec/gufo\n'
+        with patch.object(host_probe, 'Path', Proc), patch.object(host_probe, 'os') as system:
+            system.major.return_value, system.minor.return_value = 254, 1
+            for row in [valid, valid.replace('123', '124'), valid.replace('fe:01', 'fe:02'),
+                        valid.replace('r-xp', 'r--p'), valid.replace('/bundle', '/other'), None]:
+                self.assertEqual(host_probe.packaged_gufo(42), row == valid)
+            row = valid
+            with patch.object(Proc, 'readlink', return_value=Proc('/usr/lib/ld-linux-x86-64.so.2')):
+                self.assertFalse(host_probe.packaged_gufo(42))
+
+    def test_loader_alone_does_not_authorise_polling(self):
+        with patch.object(host_probe, 'packaged_gufo', return_value=False):
+            self.assertFalse(host_probe.inference_listeners(self.loader, []))
+        with patch.object(host_probe, 'packaged_gufo', return_value=True) as check:
+            rows = list(host_probe.loopback_listeners(self.loader))
+            self.assertEqual(host_probe.port_owners(rows), {45020: 'gufo'})
+            (key, cfg), = host_probe.inference_listeners(rows, []).items()
+            self.assertEqual((key[2:], cfg['adapter']), (('gufo', 42), 'gufo'))
+            self.assertFalse(host_probe.inference_listeners(rows, [45020]))
+            check.assert_called_once_with(42)
+
+    def owners(self, listing, args=b'server\0--embedding\0', endpoints=(), hybrid=None):
+        with patch.object(host_probe, 'packaged_gufo', return_value=True), \
+                patch.object(Path, 'read_bytes', return_value=args):
+            listeners = list(host_probe.loopback_listeners(listing))
+            targets = host_probe.inference_listeners(listeners, {e['port'] for e in endpoints}, lambda pid: None)
+            return host_probe.io_owner(listeners, endpoints, targets, hybrid)
+
+    def test_stall_owner_excludes_web_and_embeddings(self):
+        helpers = self.web + '\n' + self.helper
+        for flag in (b'--embedding', b'--embeddings'):
+            self.assertIsNone(self.owners(helpers, flag))
+            self.assertEqual(self.owners(helpers + '\n' + self.loader, flag), (42, 'gufo'))
+        self.assertIsNone(self.owners(self.web, endpoints=[dict(port=45000)]))
+        self.assertIsNone(self.owners(self.web + '\n' + self.loader, hybrid=dict(primary=45000)))
+
+    def test_ambiguous_engine_selection_and_explicit_primary(self):
+        listing = self.loader + '\n' + self.helper
+        self.assertIsNone(self.owners(listing, b'server'))
+        self.assertEqual(self.owners(listing, b'server', [dict(port=45010)]), (20, 'llama.cpp'))
+        self.assertEqual(self.owners(listing, b'server', [dict(port=45010, cpu_helper=True)]), (42, 'gufo'))
+        self.assertEqual(self.owners(listing, b'server', hybrid=dict(primary=45020)), (42, 'gufo'))
+        self.assertIsNone(self.owners(self.loader + '\n' + self.loader.replace('pid=42', 'pid=44')))
+
+    def test_stall_counters_do_not_span_reused_pid_or_moved_cgroup(self):
+        with tempfile.TemporaryDirectory() as root:
+            sampler = host_probe.StorageSampler(Path(root), Path(root))
+            with patch.object(sampler, 'cgroup', side_effect=[Path('a'), Path('a'), Path('b'), Path('b')]), \
+                    patch.object(host_probe, 'psi_full', side_effect=range(0, 800000, 100000)):
+                first, reused, moved, stable = [sampler.sample(t, 42, 'gufo', birth)
+                                               for t, birth in enumerate(['10', '11', '11', '11'])]
+        for sample in (first, reused, moved):
+            self.assertIsNone(sample.get('engine_stall'))
+        self.assertAlmostEqual(stable['engine_stall'], 20)
+        self.assertEqual(stable['engine_pid'], 42)
+
+    def test_root_cgroup_is_not_engine_pressure(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root)
+            (proc / '42').mkdir()
+            sampler = host_probe.StorageSampler(proc, proc)
+            for group in ('/', '/../../other'):
+                (proc / '42' / 'cgroup').write_text('0::' + group + '\n')
+                self.assertIsNone(sampler.cgroup(42))
+
+    def test_stall_graph_does_not_relabel_host_or_predecessor(self):
+        trends = infra.HostTrends()
+        host = dict(name='Box', hardware={}, endpoints=[], storage=dict(host_stall=33))
+        trends.annotate([host], 1)
+        self.assertEqual(host['trend']['io_stall'], [33])
+        for t, pid in [(2, 42), (3, 43)]:
+            host['storage'] = dict(engine='gufo', engine_pid=pid, engine_stall=t)
+            trends.annotate([host], t)
+            self.assertEqual(host['trend']['io_stall'], [t])
+        host['storage'] = dict(host_stall=7)
+        trends.annotate([host], 4)
+        self.assertEqual(host['trend']['io_stall'], [7])
+
+    def status(self, warm, recognised, height, model='example.gguf'):
+        h = infra.RemoteHost(dict(name='Box', ssh='box', endpoints=[]), deck.LlamaCppSource, deck.parse_prometheus)
+        if warm:
+            old = self.loader.replace('ld-linux-x86-64', 'crucible').replace('pid=42', 'pid=41')
+            h.ingest('!discovery', dict(available=True, listeners=list(host_probe.inference_listeners(old, []).items())), 1)
+        with patch.object(host_probe, 'packaged_gufo', return_value=recognised):
+            rows = list(host_probe.loopback_listeners(self.helper + '\n' + self.loader))
+            targets = host_probe.inference_listeners(rows, [])
+        h.ingest('!discovery', dict(available=True, listeners=list(targets.items())), 4)
+        for key in targets:
+            embeds = key[0] == 45010
+            h.ingest(key, dict(model_status=200, models=['fixture'], health_status=200, health='ok',
+                               slots_status=200, metrics_status=200, metrics='llamacpp:requests_processing 0\n',
+                               slots=[dict(id=j, is_processing=False, n_ctx=4096) for j in range(1 if embeds else 4)],
+                               embedding=embeds), 4)
+        v = h.view(5)
+        v['process_rows'] = host_probe.attach_ports([dict(name='other', pid=42, model_arg=model)],
+                                                    host_probe.port_pids(rows), {k[0] for k in targets})
+        snap = dict(now=5, wall_offset=0, hosts=[v])
+        return deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(snap, 120, height, {})))
+
+    def test_unmatched_model_is_visible_with_only_embeddings(self):
+        for height in (48, 60):
+            fresh = self.status(False, False, height)
+            self.assertEqual(fresh, self.status(True, False, height))
+            self.assertIn('GPU · no endpoint match', fresh)
+            self.assertIn('Embeddings', fresh)
+            self.assertNotIn('crucible', fresh.lower())
+
+    def test_generic_gpu_work_is_not_an_inference_warning(self):
+        self.assertNotIn('no endpoint match', self.status(True, False, 48, model=None))
+
+    def test_packaged_gufo_matches_after_a_switch_and_at_startup(self):
+        for height in (48, 60):
+            fresh = self.status(False, True, height)
+            self.assertEqual(fresh, self.status(True, True, height))
+            self.assertIn('Gufo :45020   ready   0/4 busy', fresh)
+            self.assertNotIn('no endpoint match', fresh)
+            self.assertNotIn('offline', fresh)
+            self.assertNotIn('Shared KV pool', fresh)
+
+
+class GufoLifecycleTests(unittest.TestCase):
+    """Synthetic slot and listener sequences. No client, machine or model is required."""
+
+    def setUp(self):
+        self.config = dict(name='Test', port=48081, adapter='gufo')
+        self.host = infra.RemoteHost(dict(name='Box', endpoints=[]), deck.LlamaCppSource, deck.parse_prometheus)
+        self.key = (48081, '127.0.0.1', 'gufo', 81)
+        self.host.ingest('!discovery', dict(available=True, listeners=[(self.key, self.config)]), 0)
+        self.ep = self.host.endpoints[self.key]
+
+    @staticmethod
+    def slot(i, task=-1, decoded=0, prompt=80, fresh=60):
+        return dict(id=i, id_task=task, n_ctx=4096, is_processing=task != -1,
+                    n_prompt_tokens=prompt if task != -1 else 0, n_prompt_tokens_cache=20 if task != -1 else 0,
+                    n_prompt_tokens_processed=fresh if task != -1 else 0, next_token=[dict(n_decoded=decoded)])
+
+    def sample(self, now, *slots, **extra):
+        data = dict(engine='gufo', owner_pid=81, model_status=200, models=['test'], health_status=200,
+                    health='ok', slots_status=200, slots=list(slots), metrics_status=200)
+        self.ep.ingest(now, dict(data, **extra))
+        return self.ep.view(now, True)
+
+    def test_one_release_preserves_other_decoders_and_rate_window(self):
+        self.sample(1, self.slot(0, 12, 7), self.slot(1, 13, 9))
+        view = self.sample(2, self.slot(0), self.slot(1, 13, 19))
+        self.assertEqual([(r['task'], r['output']) for r in view['history']], [(12, 7)])
+        self.assertFalse(view['history'][0]['output_exact'])
+        self.assertIsNone(view['slots'][0]['task'])
+        self.assertEqual(view['slots'][1]['decode_rate'], 10)
+        self.assertFalse(view['boundaries'])
+        self.sample(3, self.slot(0), self.slot(1))
+        view = self.sample(4, self.slot(0), self.slot(1))
+        self.assertEqual([r['task'] for r in view['history']], [13, 12])
+        self.assertEqual([s['last']['task'] for s in view['slots']], [12, 13])
+        self.assertTrue(all(r['status'] == 'ended' for r in view['history']))
+
+    def test_released_and_back_to_back_requests_reach_past_once(self):
+        self.sample(1, self.slot(0))
+        self.sample(2, self.slot(0, 11, 8))
+        self.sample(3, self.slot(0, 12, 4))
+        self.sample(4, self.slot(0))
+        self.sample(5, self.slot(0, 13, 1))
+        self.sample(6, self.slot(0))
+        self.host.ingest('!discovery', dict(available=True, listeners=[]), 7)
+        self.assertEqual([r['task'] for r in self.host.view(7)['retired']], [13, 12, 11])
+
+    def test_prompt_is_fixed_while_logical_context_grows(self):
+        for t, (fresh, out, used) in enumerate([(0, 0, 20), (40, 0, 60), (60, 1, 81), (60, 27, 107)]):
+            slot = self.sample(t, self.slot(0, 1, out, fresh=fresh))['slots'][0]
+            self.assertEqual((slot['input'], slot['occupancy']), (80, used))
+            self.assertTrue(slot['context_estimate'])
+        v = self.host.view(3)
+        text = deck.ANSI.sub('', '\n'.join(deck.infrastructure_frame(dict(hosts=[v], now=3, wall_offset=0), 120, 48, {})))
+        self.assertIn('~107', text)
+        row, = self.sample(4, self.slot(0))['history']
+        self.assertEqual((row['input'], row['new'], row['cached'], row['output']), (80, 60, 20, 27))
+        self.assertIsNone(row['ctx_end'])
+
+    def test_missing_or_inconsistent_counts_do_not_fabricate_context(self):
+        for t, slot in enumerate([self.slot(0, 1, 0, fresh=None), self.slot(0, 1, 0, fresh=75),
+                                  self.slot(0, 1, 2, prompt=None), self.slot(0, 1, 40, prompt=4090)]):
+            self.assertIsNone(self.sample(t, slot)['slots'][0]['occupancy'])
+
+    def test_llama_native_occupancy_is_not_incremented_twice(self):
+        view = self.sample(1, self.slot(0, 1, 7, prompt=87), engine='llama.cpp')
+        self.assertEqual(view['slots'][0]['occupancy'], 87)
+        self.assertFalse(view['slots'][0]['context_estimate'])
+
+    def test_a_new_owner_can_reuse_task_and_slot_numbers(self):
+        self.sample(1, self.slot(0, 41, 10))
+        self.sample(2, self.slot(0))
+        self.sample(3, self.slot(0, 41, 3), owner_pid=82)
+        view = self.sample(4, self.slot(0), owner_pid=82)
+        self.assertEqual([r['output'] for r in view['history']], [3, 10])
+        self.assertEqual(len(view['boundaries']), 1)
+
+    def test_a_journal_does_not_mask_a_standalone_successor(self):
+        self.sample(1, self.slot(0), journal=[])
+        self.ep.journal.append(dict(task=5, end=1, status='done', source='journal'))
+        self.ep.ingest(2, dict(engine='gufo', owner_pid=82, health_status=503))
+        self.sample(3, self.slot(0, 1, 2), owner_pid=82)
+        result = self.sample(4, self.slot(0), owner_pid=82)
+        self.assertEqual([r['task'] for r in result['history']], [1, 5])
+
+    def test_discovery_resolves_the_exact_pid_before_the_next_hardware_tick(self):
+        rows = [dict(pid=81, name='gufo', ports=[]), dict(pid=82, name='gufo', ports=[48081])]
+        self.host.ingest(None, dict(gpu_processes=rows), 1)
+        self.ep.ingest(1, dict(engine='gufo', owner_pid=81, health_status=503))
+        self.assertEqual([r['ports'] for r in self.host.view(1)['hardware']['gpu_processes']], [[48081], []])
+        self.sample(2, self.slot(0))
+        self.assertEqual([r['ports'] for r in self.host.view(2)['hardware']['gpu_processes']], [[48081], []])
+        self.assertEqual(rows[0]['ports'], [])
+        self.host.ingest('!discovery', dict(available=True, listeners=[], bindings=[]), 3)
+        self.assertEqual([r['ports'] for r in self.host.view(3)['hardware']['gpu_processes']], [[], []])
+
+    def test_matching_numbers_on_two_slots_are_independent(self):
+        self.sample(1, self.slot(0, 7, 4), self.slot(1, 7, 8))
+        self.sample(2, self.slot(0), self.slot(1))
+        self.host.ingest('!discovery', dict(available=True, listeners=[]), 3)
+        self.assertEqual(sorted(r['output'] for r in self.host.view(3)['retired']), [4, 8])
+
+    def test_real_counter_reset_keeps_the_engine_semantics(self):
+        self.sample(1, self.slot(0, 40, 5))
+        view = self.sample(2, self.slot(0, 1, 2))
+        self.assertEqual(view['history'][0]['status'], 'lost')
+        self.assertEqual(view['slots'][0]['occupancy'], 82)
+
+    def test_past_shows_three_latest_then_embeddings_without_trimming_history(self):
+        for task in range(1, 11):
+            self.sample(2*task, self.slot(0, task, 3))
+            self.sample(2*task+1, self.slot(0))
+        host = self.host.view(21)
+        current = host['endpoints'][0]
+        history = current['history']
+        self.assertEqual(len(history), 10)
+        # Earlier servers and a standby profile share one display budget, ordered by completion.
+        host['retired'] = [dict(history[0], port=49000+i, end=i) for i in range(10)]
+        standby = dict(current, port=49010, standby=True, discovered=False, history=history[:1])
+        embedding = dict(current, port=49011, embedding=True, models=['vector'], history=[])
+        host['endpoints'] = [embedding, current, standby]
+        snap = dict(hosts=[host], now=21, wall_offset=0)
+        for height in (48, 60):
+            with self.subTest(height=height):
+                lines = deck.infrastructure_frame(snap, 120, height, {})
+                body = [deck.ANSI.sub('', line).strip() for line in lines[:-1] if line.strip()]
+                past = next(i for i, line in enumerate(body) if line.startswith('Past '))
+                self.assertEqual(sum(line.startswith('ended ') for line in body[:past]), 10)
+                self.assertEqual([line.split()[0] for line in body[past+1:-1]], ['49010', '49009', '49008'])
+                self.assertTrue(body[-1].startswith('Embeddings '))
+                self.assertEqual([r['end'] for r in host['retired']], list(range(10)))
+                self.assertEqual(len(current['history']), 10)
+
+    def test_all_sixteen_observed_results_survive_engine_changes(self):
+        # Two standalone requests, seven journal completions, seven more standalone requests.
+        self.sample(1, self.slot(0, 8, 3), self.slot(1, 9, 4))
+        self.sample(2, self.slot(0), self.slot(1))
+        c = self.key[:2] + ('crucible', 82)
+        self.host.ingest('!discovery', dict(available=True, listeners=[(c, dict(self.config, adapter='crucible'))]), 3)
+        for i in range(7):
+            record = host_probe.CrucibleJournal.turn_record(f'2026-01-01T00:00:0{i}Z',
+                                                            dict(request_id=i+1, completion_tokens=12))
+            self.host.ingest('!journal', dict(endpoint=c, instance=82, journal=[record]), 4+i)
+        key = self.key[:3] + (83,)
+        self.host.ingest('!discovery', dict(available=True, listeners=[(key, self.config)]), 11)
+        self.ep = self.host.endpoints[key]
+        for i in range(1, 4):
+            self.sample(11+i, self.slot(0, i, 2), owner_pid=83)
+        self.sample(15, self.slot(0), owner_pid=83)
+        self.sample(16, *(self.slot(i, 4+i, 9) for i in range(4)), owner_pid=83)
+        self.sample(17, *(self.slot(i) for i in range(4)), owner_pid=83)
+        host = self.host.view(17)
+        self.assertEqual(len(host['retired']), 9)
+        recent = host['endpoints'][0]['history']
+        self.assertEqual(sorted(r['task'] for r in recent), list(range(1, 8)))
+        self.assertTrue(all(r['status'] not in ('lost', 'unseen') for r in recent + host['retired']))
+
+
 class InfrastructureTests(unittest.TestCase):
     def setUp(self):
         # A fixed inventory: the live infrastructure.json is the user's own and changes (extra endpoints, LED choice).
@@ -46,13 +460,134 @@ class InfrastructureTests(unittest.TestCase):
         self.sample = dict(model_status=200, models=['example'], health_status=200, health='ok',
                            slots_status=200, slots=[{'id': 0, 'is_processing': False, 'n_ctx': 4096}])
 
+    def test_experimental_listeners_stay_passive_until_recognized(self):
+        listing = '\n'.join(f'LISTEN 0 42 127.0.0.1:{port} 0.0.0.0:* users:(("{name}",pid={pid},fd=3))'
+                            for port, name, pid in [(31333, 'python3', 301), (31334, 'python3', 302),
+                                                    (31335, 'vllm-experimental', 303), (31336, 'ssh', 304)])
+        unknown = set()
+        with patch.object(host_probe, 'engine_hint', return_value='DMTP5'):
+            targets = host_probe.inference_listeners(listing, set(), {301: (601, 'strata-nemochonk')}.get, unknown)
+        key, = targets
+        self.assertEqual(key, (31333, '127.0.0.1', 'python3', 301))
+        self.assertEqual(targets[key]['worker'], 601)
+        self.assertEqual(unknown, {(31335, 303, 'vllm-experimental')})
+        self.assertEqual(host_probe.inference_listeners(listing, {31333}, lambda pid: None), {})
+        self.assertEqual(deck.strata_engines({301}, {301: (1, 'python.exe'), 601: (301, 'strata-nemochonk.exe'),
+                                                    602: (301, 'strata-vision.exe')}), {301: (601, 'strata-nemochonk.exe')})
+
+    def test_live_profile_change_observed_offline_and_missing_telemetry(self):
+        self.host.config['follow_listeners'] = True
+        self.host.ingest(None, {}, 1)
+        self.host.ingest('Inference', dict(model_status=None), 1)
+        def scan(keys, listeners):
+            self.host.ingest('!discovery', dict(available=True, listening=listeners,
+                listeners=[[k, dict(name='worker', port=k[0], adapter='llama.cpp')] for k in keys]), 2)
+            return self.host.view(2)['endpoints']
+        self.assertEqual(scan([], [])[0]['state'], 'offline')
+        self.assertIn('no telemetry', scan([], [18194])[0]['state'])
+        key = [30123, '127.0.0.1', 'python3', 43]
+        scan([key], [])
+        data = dict(self.sample, engine='Strata', owner_pid=77, models=['alpha'], strata_live={'state':'idle'},
+                    strata_requests=[dict(id='a12345', time=time.time())], strata_detail=dict(method='DMTP5'))
+        self.host.ingest(key, data, 2)
+        old, active = scan([key], [])
+        self.assertTrue(old['standby'])
+        self.assertEqual(active['slots'][0]['phase'], 'idle')
+        self.assertEqual(active['detail']['method'], 'DMTP5')
+        self.host.ingest(key, dict(data, models=['beta'], owner_pid=78, strata_requests=[]), 2)
+        active = scan([key], [])[-1]
+        self.assertEqual((active['models'], active['history']), (['beta'], []))
+        self.host.ingest(key, dict(self.sample, metrics_status=403), 2)
+        denied = scan([key], [])[-1]
+        self.assertIn('denied', denied['state'])
+        self.assertIsNone(denied['detail'])
+        self.assertIsNone(denied['slots'])
+        self.assertTrue(scan([], [])[-1]['gone'])
+
+    def test_remote_strata_progress_and_speculation(self):
+        live = dict(state='reading', prompt_read=45056, prompt_tokens=132096, reused=0, prefill_tok_s_mean=989.02)
+        data = dict(self.sample, slots=[dict(id=0,n_ctx=262144,is_processing=True,n_prompt_tokens=132096)],
+                    strata_live=live, strata_requests=[], metrics_status=200)
+        self.ep.ingest(1, data)
+        s = self.ep.view(1,True)['slots'][0]
+        self.assertEqual((s['processed'],s['prefill_rate']), (45056,989.02))
+        self.ep.ingest(2, dict(data, strata_live=dict(live,state='generating',generated=82,tok_s=47.3)))
+        self.assertEqual(self.ep.view(2,True)['slots'][0]['decode_rate'],47.3)
+        failed = dict(data,metrics_status=503)
+        del failed['strata_live']
+        self.ep.ingest(3,failed)
+        view = self.ep.view(3,True)
+        self.assertIn('no telemetry',view['state'])
+        self.assertEqual(infra.slot_rates(dict(endpoints=[view])), (None,None))
+        body = dict(engine=dict(drafting='off',custom=dict(drafting=dict(on=True))),
+                    totals=dict(drafts_accepted=105,drafts_offered=180),
+                    conversation_cache=dict(enabled=True,slots=12,parked=0,evictions=0,prompt_tokens=100,
+                                            reused_tokens=40,private='not for display'))
+        result = host_probe.strata_detail(body, 'DMTP5')
+        line = deck.speculation_line(result)
+        self.assertIn('DMTP5 total 105/180 (58.3%)',line)
+        self.assertIn('reuse 40.0%',line)
+        self.assertNotIn('private',str(result))
+        body = dict(engine=dict(drafting='dflash2'),requests=[dict(drafts_accepted=3,drafts_offered=4)])
+        self.assertIn('DFLASH2 last 3/4 (75.0%)',deck.speculation_line(host_probe.strata_detail(body)))
+        self.assertNotIn('accepted',host_probe.strata_detail(dict(totals=dict(drafts_accepted=0,drafts_offered=0))))
+
+    def test_draft_column_preserves_missing_and_zero(self):
+        rows = [infra.strata_row(dict(time=time.time(), id='001122', drafts_accepted=0, drafts_offered=10), 8),
+                infra.strata_row(dict(time=time.time(), id='002233'), 8)]
+        self.assertEqual(deck.draft_percent(rows[0]), '0.0%')
+        self.assertIsNone(deck.draft_percent(rows[1]))
+        self.assertIsNone(rows[1]['cached'])
+        self.assertEqual(deck.draft_percent(dict(acceptance_pct=34)), '34.0%')
+        self.assertNotIn('draft', deck.recent_table_rows(rows, 90)[0])
+        self.assertIn('draft', deck.recent_table_rows(rows, 124)[0])
+
+    def test_local_slot_identity_on_engine_reload(self):
+        source = deck.LlamaCppSource('http://127.0.0.1:31234', 1)
+        for i, alias in enumerate(('first', 'second')):
+            source.ingest(i, dict(slots=(200, [dict(id=0, is_processing=False, n_ctx=1000)], None),
+                                  props=(200, dict(model_alias=alias, build_info='strata'), None),
+                                  strata=dict(live=dict(state='idle'), engine=dict(drafting='dflash2'),
+                                              totals=dict(drafts_accepted=i, drafts_offered=6))))
+            view = source.view(i)
+            self.assertEqual(view['model'], alias)
+            self.assertEqual(view['detail']['accepted'], i)
+            self.assertEqual(view['detail']['method'], 'DFLASH2')
+        source.ingest(4, dict(slots=(200, [dict(id=0, is_processing=True, n_ctx=1000)], None),
+                              strata=None, strata_status=403))
+        view = source.view(4)
+        view['local_machine'] = True
+        self.assertEqual(infra.direct_endpoint(view, {})['state'], 'ready · metrics denied')
+        self.assertNotIn('detail', view)
+
+    def test_discovered_auth_is_pinned(self):
+        from types import SimpleNamespace
+        cfg = dict(executable='/bin/llama-server', key_file='/unused')
+        system = SimpleNamespace(image_name=lambda pid,full: '/bin/llama-server', listening_pids=lambda peer_port=None:{19222: 11})
+        sock = SimpleNamespace(getpeername=lambda:('127.0.0.1',19222),getsockname=lambda:('127.0.0.1',45678))
+        with patch('builtins.open', unittest.mock.mock_open(read_data='fixture')) as f:
+            self.assertIsNone(deck.local_auth(system,22,19222,cfg)(sock))
+            self.assertIsNone(deck.local_auth(system,11,19223,cfg)(sock))
+            f.assert_not_called()
+            self.assertEqual(deck.local_auth(system,11,19222,cfg)(sock),{'Authorization':'Bearer fixture'})
+        # A port reassigned between discovery and polling must receive no header.
+        with patch.object(host_probe.http.client,'HTTPConnection') as http, patch.object(host_probe.subprocess,'run') as run:
+            run.return_value.stdout = 'users:(("other",pid=22,fd=7))'
+            self.assertEqual(host_probe.read_api(19222,'/metrics',{},owner=11), (403,None))
+            http.return_value.request.assert_not_called()
+
     def test_local_first_and_inventory_without_endpoints(self):
         options = deck.parse_options([])
         monitor = deck.Monitor(options)
         snap = monitor.snapshot(5)
         self.assertFalse(snap['overview_default'])
         self.assertEqual([h['name'] for h in snap['hosts']], [infra.socket.gethostname()])
-        self.assertIn('Infrastructure', ''.join(deck.render(snap, 110, 25, {'infrastructure': True})))
+        for width, height, paused in ((110, 25, False), (120, 48, False), (120, 60, True)):
+            lines = deck.render(snap, width, height, {'infrastructure': True, 'paused': paused})
+            title = f'InferDeck {deck.VERSION}'
+            right = ('PAUSED   ' if paused else '') + deck.clock(snap['now'] + snap['wall_offset'])
+            self.assertEqual(deck.ANSI.sub('', lines[0]), title + right.rjust(width - len(title)))
+            self.assertIn(infra.socket.gethostname(), deck.ANSI.sub('', lines[1]))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, 'hosts.json')
             path.write_text('{"hosts":[{"name":"other","ssh":"test"}]}')
@@ -112,6 +647,51 @@ class InfrastructureTests(unittest.TestCase):
             self.assertEqual(host_probe.cpu_thermal(root), dict(temp=34.875, sensor='Tctl', driver='k10temp'))
             (root/'hwmon2'/'temp1_input').unlink()
             self.assertEqual(host_probe.cpu_thermal(root), {})
+
+    def test_embedding_slots_stay_off_leds_even_with_explicit_ports(self):
+        helper = dict(name='aux', port=9101, embedding=True, discovered=True,
+                      slots=[dict(id=1, observed=True, activity='prefill', prefill_rate=200)])
+        model = dict(name='text', port=9102, slots=[dict(id=0, observed=False, activity='idle')])
+        host = dict(hardware={}, endpoints=[helper, model])
+        for ports in (None, [9101, 9102], [9102]):
+            host['led_ports'] = ports
+            text = '\n'.join(deck.ANSI.sub('', row) for row in deck.host_led_rows(host, 120, True))
+            self.assertIn('#0', text)
+            self.assertNotIn('#1', text)
+            self.assertNotIn('PREFILL', text)
+            self.assertNotIn(':9102', text)
+        host.update(endpoints=[helper], led_ports=None)
+        self.assertEqual(deck.host_led_rows(host, 120, True), [])
+
+    def test_overview_footer_shows_reset_and_available_controls(self):
+        snap = self.monitor.snapshot(5)
+        for remote in (False, True):
+            snap['hybrid_only'] = remote
+            for width in (80, 120):
+                footer = deck.ANSI.sub('', deck.render(snap, width, 40)[-1])
+                self.assertEqual('i local detail' in footer, not remote)
+                self.assertIn('r reset   p pause   q quit', footer)
+                self.assertTrue(footer.rstrip().endswith('— unavailable'))
+
+    def test_passive_footer_fits_at_eighty_columns(self):
+        snap = self.monitor.snapshot(5)
+        snap['hosts'][-1]['hybrid'] = dict(passive=True, live={}, rows=[], caps=[], unmatched=[])
+        footer = deck.ANSI.sub('', deck.render(snap, 80, 40)[-1])
+        self.assertIn('h jobs   e Gufo   [ older   ] newer', footer)
+        self.assertIn('r reset   p pause   q quit', footer)
+        self.assertTrue(footer.rstrip().endswith('— unavailable'))
+
+    def test_partial_reuse_in_wide_and_narrow_history(self):
+        self.host.ingest('Inference', self.sample, 100)
+        self.ep.recent = [dict(slot=0, task=1, end=97, source='metrics', status='done',
+                               input=80000, cached=79984, new=16)]
+        snap = self.monitor.snapshot(100)
+        for width in (84, 130):
+            text = deck.ANSI.sub('', '\n'.join(deck.render(snap, width, 48)))
+            self.assertIn('99.98%', text)
+            self.assertNotIn('100.0% M', text)
+        text = deck.speculation_line(dict(cache=dict(prompt_tokens=80000, reused_tokens=79984)))
+        self.assertIn('reuse 99.98%', text)
 
     def test_host_leds_use_current_slot_and_host_sensors(self):
         slot = dict(id=1, observed=True, activity='decode', decode_rate=20)
@@ -560,11 +1140,28 @@ class InfrastructureTests(unittest.TestCase):
             self.assertIn('GPUBOX', ''.join(lines))
         self.assertNotIn('GPUBOX', ''.join(deck.render(snap, 120, 30, {'infrastructure': False})))
 
+    def test_discovery_keys_are_independent_of_the_current_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'inventory.json')
+            rule = dict(executable='/opt/engine/python', key_file='~/.config/engine/monitor.key')
+            remote = dict(name='BOX', ssh='box', discovery_keys={'19100': rule})
+            data = dict(local='MONITOR', hosts=[remote], discovery_keys={
+                '19101': dict(executable=sys.executable, key_file=str(Path(tmp, 'monitor.key')))})
+            path.write_text(json.dumps(data))
+            self.assertEqual(infra.inventory(path)['hosts'][0]['discovery_keys']['19100'], rule)
+            for bad in (dict(executable='python'), dict(key_file='monitor.key'), dict(token='invalid')):
+                remote['discovery_keys']['19100'] = dict(rule, **bad)
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, 'discovery_keys'):
+                    infra.inventory(path)
+
     def test_scoped_auth_and_read_only_wire_format(self):
         with tempfile.TemporaryDirectory() as tmp:
             key = Path(tmp, 'key')
             config = dict(self.ep.config, key_file=str(key))
             self.assertEqual(host_probe.poll_endpoint(config), {'key_error': True})
+            key.write_text('x' * 8193)
+            self.assertEqual(host_probe.poll_endpoint(config, self.fail), {'key_error': True})
             key.write_text('fixture-key')
             def get(port, path, headers):
                 self.assertEqual(port, 18194)
@@ -594,6 +1191,166 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual(paths, ['/v1/models', '/health', '/slots', '/metrics'])
         self.assertEqual(data['metrics'], 'llamacpp:prompt_tokens_total 26200')
         self.assertEqual(infra.endpoint_status(data, 'gufo'), 'ready')
+
+    def test_crucible_aggregate_slots_and_queue_are_visible_without_invented_rates(self):
+        paths = []
+        def get(port, path, headers, address='127.0.0.1'):
+            paths.append(path)
+            data = {
+                '/v1/models': {'crucible_version': '0.56.0',
+                               'data': [{'id': 'example-model', 'owned_by': 'crucible'}]},
+                '/health': {'status': 'ok', 'active': 2, 'queued': 1, 'sessions': 4, 'context': 393216},
+                '/metrics': 'crucible_active_requests 2\ncrucible_queued_requests 1\n'
+                            'crucible_prompt_tokens_total 100\ncrucible_completion_tokens_total 20',
+            }
+            return (200, data[path]) if path in data else (404, None)
+
+        data = host_probe.poll_endpoint(dict(name='Inference', adapter='llama.cpp', port=29090), get)
+        self.assertEqual(data['engine'], 'Crucible')
+        self.assertNotIn('/slots', paths)
+        self.assertIn('crucible_prompt_tokens_total', data['metrics'])
+        self.assertEqual(infra.endpoint_status(data, 'llama.cpp'), 'ready')
+        self.host.ingest('Inference', data, 5)
+        view = self.ep.view(5, True)
+        self.assertEqual(view['state'], 'ready')
+        self.assertEqual(view['queued'], 1)
+        self.assertEqual(view['requests_processing'], 2)
+        self.assertEqual(view['n_ctx'], 393216)
+        self.assertEqual([s['observed'] for s in view['slots']], [True, True, False, False])
+        self.assertEqual([s['phase'] for s in view['slots']], ['busy', 'busy', 'idle', 'idle'])
+        self.assertEqual(infra.slot_rates(dict(endpoints=[view])), (None, None))
+        frame = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(5), 140, 60,
+                                                        {'infrastructure': True})))
+        self.assertIn('2/4 busy', frame)
+        self.assertIn('1 queued', frame)
+        self.assertIn("context / 393'216", frame)
+        stale = self.ep.view(21, True)
+        self.assertEqual(stale['state'], 'stale')
+        self.assertEqual(len(stale['slots']), 4)
+        self.assertEqual(stale['slots'][0]['n_ctx'], 393216)
+        self.assertIsNone(stale['slots'][0]['observed'])
+
+    @staticmethod
+    def crucible_turn_line():
+        return ('2026-12-25T16:42:56+01:00 testhost worker[4150]: crucible_turn '
+                '{"request_id": 118, "prompt_tokens": 135381, "cached_tokens": 123426, '
+                '"prefill_tokens": 11955, "completion_tokens": 1013, "queue_s": 0.0001, '
+                '"prefill_s": 6.9586, "decode_s": 12.3137, "ttft_s": 6.9753, "finish": "stop", '
+                '"slot_context": 393216}')
+
+    def test_crucible_journal_rates_and_turn_history_are_measured(self):
+        journal = host_probe.CrucibleJournal()
+        prefix = '2026-12-25T16:42:42+01:00 testhost worker[4150]: '
+        lines = [
+            prefix + 'crucible_prefill {"request_id": 118, "done": 131618, "total": 135381, '
+                     '"chunk_rows": 4096, "elapsed_s": 4.7154}',
+            prefix + 'crucible_prefill {"request_id": 118, "done": 135381, "total": 135381, '
+                     '"chunk_rows": 3763, "elapsed_s": 6.9752}',
+            prefix + 'crucible_decode {"request_id": 118, "completion_tokens": 73, "elapsed_s": 1.03, '
+                     '"tok_s": 70.8738, "active_decoders": 1}',
+            prefix + 'crucible_decode {"request_id": 118, "completion_tokens": 148, "elapsed_s": 2.0505, '
+                     '"tok_s": 72.1759, "active_decoders": 1}',
+        ]
+        for index, line in enumerate(lines[:2]):
+            journal.handle(line, now=100 + index)
+        prefill_rate = journal.live[118]['prefill_rate']
+        for index, line in enumerate(lines[2:], start=2):
+            journal.handle(line, now=100 + index)
+        live = journal.live[118]
+        self.assertEqual(live['phase'], 'decode')
+        self.assertAlmostEqual(prefill_rate, (135381 - 131618) / (6.9752 - 4.7154))
+        self.assertAlmostEqual(live['decode_rate'], (148 - 73) / (2.0505 - 1.03))
+        self.assertFalse(live['decode_exact'])
+        record = journal.handle(self.crucible_turn_line(), now=110)
+        self.assertIsNotNone(record)
+        self.assertNotIn(118, journal.live)
+        self.assertEqual(record['request'], 'r118')
+        self.assertEqual(record['duration_ms'], 19289.0)
+        row = infra.journal_row(record, time.monotonic())
+        self.assertEqual((row['task'], row['slot'], row['input'], row['cached'], row['new'], row['output']),
+                         (118, '–', 135381, 123426, 11955, 1013))
+        self.assertEqual((row['ctx_end'], row['slot_context']), (136394, 393216))
+        self.assertAlmostEqual(row['prefill_rate'], 11955 / 6.9586)
+        self.assertAlmostEqual(row['decode_rate'], 1013 / 12.3137)
+        self.assertEqual(row['engine_first_token_s'], 6.9753)
+        self.assertTrue(row['prefill_exact'] and row['decode_exact'] and row['output_exact'])
+
+    def test_crucible_request_rows_reach_leds_graphs_context_and_history(self):
+        stamp, _, fields = host_probe.CrucibleJournal.parse(self.crucible_turn_line())
+        record = host_probe.CrucibleJournal.turn_record(stamp, fields)
+        record['instance'] = 4150
+        now = time.monotonic()
+        data = dict(
+            engine='Crucible', crucible_engine=True, owner_pid=4150, health='ok', health_status=200,
+            model_status=200, slots_status=404, metrics_status=200, models=['example-model'],
+            crucible=dict(active=1, queued=0, sessions=4, context=393216),
+            crucible_kv_pool=dict(
+                supported=True, sample_age_s=0,
+                tokens=dict(active_tokens=136394, cached_tokens=250000, free_tokens=6822, total_tokens=393216),
+                sessions=dict(active_streams=1, max_streams=4, items=[dict(
+                    id='req-118', prompt_tokens=135381, generated_tokens=148, age_s=2.0,
+                    private_pages=2100, shared_prefix_pages=0, spilled_pages=0)]),
+                segments=dict(allocated_segments=6, max_segments=10, pressure_state='normal')),
+            crucible_live=[dict(request_id=118, phase='decode', decode_rate=73.5, age_s=0.2,
+                                generated_tokens=148)],
+            journal=[record])
+        self.host.ingest('Inference', data, now)
+        view = self.ep.view(now, True)
+        self.assertTrue(view['request_mode'])
+        active = next(s for s in view['slots'] if s.get('request_label') == 'req-118')
+        self.assertIsNone(active['slot'])
+        self.assertEqual((active['phase'], active['decode_rate'], active['occupancy']),
+                         ('decode', 73.5, 135529))
+        self.assertEqual(len(view['slots']), 4)
+        self.assertTrue(all(s['id'] is None for s in view['slots'] if not s['observed']))
+        self.assertEqual(infra.slot_rates(dict(endpoints=[view])), (73.5, 0.0))
+        led = [deck.ANSI.sub('', row) for row in deck.host_led_rows(self.host.view(now), 140, False)]
+        text = '\n'.join(led)
+        self.assertIn('DECODE', text)
+        self.assertIn('req-118', text)
+        self.assertIn('~tok/s', text)
+        expected_led = [deck.ANSI.sub('', row) for row in deck.led_number(73.5, deck.GREEN, False)]
+        self.assertTrue(all(any(piece in row for row in led) for piece in expected_led))
+        self.assertTrue(any(any(char in row for char in '█▀▄') for row in led))
+        self.assertNotIn('#0', text)
+        high = self.host.view(now)
+        high['endpoints'][0]['slots'][0]['decode_rate'] = 12000
+        high_led = [deck.ANSI.sub('', row) for row in deck.host_led_rows(high, 140, False)]
+        self.assertFalse(any(any(char in row for char in '█▀▄') for row in high_led))
+        stale = self.ep.view(now + 20, True)
+        self.assertEqual(stale['state'], 'stale')
+        self.assertEqual(stale['slots'][0]['request_label'], '—')
+        self.assertIsNone(stale['slots'][0]['slot'])
+        snap = self.monitor.snapshot(now)
+        host_snap = next(host for host in snap['hosts'] if host['name'] == self.host.config['name'])
+        self.assertEqual(host_snap['trend']['decode'][-1], 73.5)
+        self.assertEqual(host_snap['trend']['prefill'][-1], 0.0)
+        frame = deck.ANSI.sub('', '\n'.join(deck.render(snap, 140, 60, {'infrastructure': True})))
+        self.assertIn('req-118', frame)
+        self.assertIn('Shared KV pool', frame)
+        self.assertIn('136', frame)
+        row, = view['history']
+        self.assertEqual((row['task'], row['input'], row['cached'], row['new'], row['output']),
+                         (118, 135381, 123426, 11955, 1013))
+        header, rows, source = deck.recent_table_rows(view['history'], 160, time.time() - now)
+        self.assertEqual(source, 'journal')
+        self.assertIn('118', '\n'.join(rows))
+
+    def test_crucible_pool_export_is_numeric_and_request_safe(self):
+        exported = host_probe.crucible_kv_pool({
+            'timestamp_s': 1798213723.564, 'supported': True,
+            'tokens': {'active_tokens': 249984, 'cached_tokens': 116352, 'free_tokens': 26880,
+                       'total_tokens': 393216},
+            'sessions': {'active_streams': 1, 'max_streams': 4, 'items': [{
+                'id': 'req-136', 'state': 'decode', 'prompt_tokens': 248695, 'generated_tokens': 1227,
+                'private_pages': 3906, 'shared_prefix_pages': 0, 'spilled_pages': 0, 'age_s': 19.23,
+                'content': 'must not be exported'}]},
+            'segments': {'allocated_segments': 6, 'max_segments': 10, 'pressure_state': 'normal',
+                         'items': [{'id': 0, 'state': 'active', 'pages_total': 1024, 'pages_free': 0}]}})
+        self.assertEqual(exported['sessions']['items'][0]['id'], 'req-136')
+        self.assertEqual(exported['tokens']['active_tokens'], 249984)
+        self.assertNotIn('must not be exported', json.dumps(exported))
+        self.assertNotIn('content', exported['sessions']['items'][0])
 
     def test_gufo_image_server_rows_from_its_journal(self):
         # gufo-image (qwen-image-2.1-turbo) on GPUBOX on 2026-12-05, lines as its journal printed them (shortened).
@@ -862,6 +1619,8 @@ class InfrastructureTests(unittest.TestCase):
         text = deck.ANSI.sub('', '\n'.join(deck.render(self.monitor.snapshot(10), 160, 60)))
         line = next(l for l in text.splitlines() if '0/1 busy' in l)          # one fixed line for an embedder
         self.assertIn('481 ms   6 tokens', line)
+        self.assertIn('Embeddings', line)
+        self.assertNotIn('IDLE', text)
         # Without the --embedding flag the same lines stay an ordinary request without invented counts.
         self.host.ingest('Inference', dict(self.sample, log_id='journal:2', log_lines=lines, embedding=False), 20)
         row = next(r for r in self.ep.source.history if r['task'] == 23270)
@@ -1735,9 +2494,11 @@ class MemoryFlowTests(unittest.TestCase):
         try:
             time.sleep(0.45)
             self.assertEqual(reader.take()['state'], 'ok')
-            count, started = 2_000_000, time.monotonic()
+            # Python 3.12 on Windows can complete calibration within one
+            # monotonic clock tick. Bound the workload even for a zero delta.
+            count, started = 2_000_000, time.perf_counter()
             sum(range(count))
-            count = int(count * 0.5 / max(time.monotonic() - started, 1e-6))     # sized to about 0.5 s on this machine
+            count = int(count * 0.5 / max(time.perf_counter() - started, .005))
             started = time.monotonic()
             sum(range(count))                                           # holds the interpreter: no reading meanwhile
             held = time.monotonic() - started
@@ -2242,6 +3003,13 @@ class InferenceListenersTests(unittest.TestCase):
         self.assertEqual(targets[key], dict(port=1234, address='127.0.0.1',
                                             name='llama-server :1234', adapter='llama.cpp'))
 
+    def test_crucible_listener_is_discovered_with_its_own_adapter(self):
+        listing = self.ss_line('127.0.0.1:29090', '0.0.0.0:*', 'crucible', 4150)
+        targets = host_probe.inference_listeners(listing, {18194})
+        key, = targets
+        self.assertEqual(targets[key]['adapter'], 'crucible')
+        self.assertEqual(targets[key]['port'], 29090)
+
     def test_empty_listing_yields_no_target(self):
         # An empty listing has no line that could supply the six `ss -Hltnp` fields
         # (host_probe.py:515-517), so loopback_listeners yields nothing and the
@@ -2330,6 +3098,28 @@ class ProfileGroupTests(unittest.TestCase):
         lines = self.screen(31)
         self.assertTrue(any(line.startswith('  llama.cpp :18194   API unreachable') for line in lines))
         self.assertFalse(any('Bulk-S' in line for line in lines))
+
+    def test_optional_cpu_helper_is_compact_and_has_no_model_rate(self):
+        self.host.endpoints['Vision'] = self.host.make_endpoint(dict(
+            name='Vision', adapter='llama.cpp', port=29091, cpu_helper=True, group='vision',
+            profiles={'vision': 'vision.service'}))
+        self.host.ingest('!profiles', dict(units={'vision.service': 'inactive'}), 1)
+        self.host.ingest('Inference', self.sample(6, 393216), 1)
+        self.host.ingest('Vision', dict(model_status=None), 1)
+        self.assertFalse(any(':29091' in line for line in self.screen(2)))
+        self.host.ingest('!profiles', dict(units={'vision.service': 'active'}), 3)
+        self.host.ingest('Vision', dict(self.sample(1, 4096), models=['small-vl']), 3)
+        lines = self.screen(4)
+        pos = next(i for i, line in enumerate(lines) if line.startswith('  Vision CPU   llama.cpp :29091'))
+        self.assertIn('0/1 busy   small-vl', lines[pos])
+        self.assertFalse(any('slot ' in line for line in lines[pos + 1:]))
+        self.assertEqual(led_fields(lines), 6)
+        view = self.host.view(4)
+        helper = next(ep for ep in view['endpoints'] if ep['name'] == 'Vision')
+        helper['slots'] = [dict(observed=True, phase='decode', decode_rate=11.0)]
+        self.assertEqual(infra.slot_rates(dict(endpoints=[helper])), (None, None))
+        self.assertEqual(infra.slot_rates(view), (0.0, 0.0))
+        self.assertEqual(infra.slot_activity(view), dict(decode=0, prefill=0, other=1))
 
     def test_embeddings_without_detail_rows_and_ended_test_servers_leave(self):
         self.units(1)
@@ -2426,10 +3216,27 @@ class ProbeIsolationTests(unittest.TestCase):
                    if topic == '!discovery']
         return report, [c.kwargs for c in threads.call_args_list if c.kwargs['target'].__name__ == 'endpoints_loop']
 
+    def test_local_and_remote_probe_keep_the_same_controller_owner(self):
+        self.LISTING = 'LISTEN 0 80 127.0.0.1:45671 0.0.0.0:* users:(("python3",pid=101,fd=3))'
+        rules = {'45671': dict(executable='/opt/runtime/python', key_file='/var/run/example/monitor.key')}
+        with patch.object(host_probe, 'controller_child', return_value=(102, 'strata-poly')), \
+                patch.object(host_probe, 'engine_hint', return_value='DFLASH2'):
+            for local in ([], None):
+                report, workers = self.scan(endpoints=[], local_ports=local, discovery_keys=rules)
+                self.assertFalse(report.get('direct'))
+                self.assertNotIn('key_file', json.dumps(report))
+                worker, = workers
+                cfg = worker['args'][1]
+                self.assertEqual((cfg['listener_pid'], cfg['worker'], cfg['port']), (101, 102, 45671))
+            report, workers = self.scan(endpoints=[], local_ports=[45671], discovery_keys=rules)
+            self.assertFalse(workers)
+            self.assertFalse(report['direct'])
+
     def test_one_poll_owner_per_listener_and_explicit_gufo_port(self):
         report, workers = self.scan(endpoints=[], local_ports=[], include_ollama=False)
         self.assertEqual([k[0] for k in report['direct']], [43002])
         self.assertEqual(report['reserved'], [43001, 43003])
+        self.assertEqual(dict(report['bindings']), {43001: 11, 43002: 12})
         self.assertEqual([w['args'][1]['port'] for w in workers], [43001])
         _, workers = self.scan(endpoints=[], local_ports=[43001], include_ollama=False)
         self.assertFalse(workers)
@@ -2874,7 +3681,7 @@ class ObservationFindingsTests(unittest.TestCase):
         plain = self.screen(5)
         self.assertFalse(any('rows below' in l for l in plain))
         self.units(10)
-        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo', owner_pid=200), 10)   # restarted
+        self.host.ingest('Inference', dict(self.sample(4, 262144), engine='gufo', owner_pid=200, journal=[]), 10)
         ep.journal = [row(4, 12)] + ep.journal
         self.units(13)
         lines = self.screen(13)
